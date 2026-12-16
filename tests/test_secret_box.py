@@ -1,5 +1,3 @@
-"""Behavioral tests for SecretBox versioned AES-256-GCM envelopes."""
-
 from __future__ import annotations
 
 import base64
@@ -18,7 +16,6 @@ from certguard.controller.crypto import (
 
 KEY_1 = bytes.fromhex("00" * 16 + "11" * 16)
 KEY_2 = bytes.fromhex("22" * 16 + "33" * 16)
-# Contains bytes whose base64url encoding includes both '-' and '_' so tests cover URL-safe chars.
 URLSAFE_KEY = bytes.fromhex("fbfffe" * 10 + "fbff")
 _NONCE_SIZE = 12
 _TAG_SIZE = 16
@@ -367,7 +364,7 @@ def test_active_key_id_is_read_only() -> None:
     box = SecretBox({"k1": KEY_1}, active_key_id="k1")
 
     with pytest.raises(AttributeError):
-        box.active_key_id = "k2"  # type: ignore[misc]
+        setattr(box, "active_key_id", "k2")
 
 
 def test_repr_and_errors_do_not_leak_plaintext_or_key_material() -> None:
