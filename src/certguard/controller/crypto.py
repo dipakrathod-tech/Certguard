@@ -544,7 +544,7 @@ class AgentCA:
             )
             .add_extension(
                 x509.AuthorityKeyIdentifier.from_issuer_public_key(
-                    self._cert.public_key()
+                    self._private_key.public_key()
                 ),
                 critical=False,
             )
