@@ -306,3 +306,139 @@ async def test_attach_order_and_release_reservation(tmp_path: Path) -> None:
             stored_linked = await session.get(RateLimitBucket, linked.id)
             assert stored_linked is not None
             assert stored_linked.order_id == "ord-1"
+
+
+async def test_request_id_tracks_and_reuses_unlinked_reservation(
+    tmp_path: Path,
+) -> None:
+    gate = RateLimitGate(max_certificates=5, window=timedelta(days=7))
+    identifiers = ["example.com"]
+
+    async with await _create_store(tmp_path) as store:
+        await _seed_order(store, "ord-1")
+
+        with pytest.raises(ValueError):
+            async with store.write() as session:
+                await gate.check_and_reserve(
+                    session,
+                    identifiers,
+                    "letsencrypt-prod",
+                    is_ari_replace=False,
+                    request_id="   ",
+                    now=BASE_TIME,
+                )
+
+        with pytest.raises(ValueError):
+            async with store.write() as session:
+                await gate.check_and_reserve(
+                    session,
+                    identifiers,
+                    "letsencrypt-prod",
+                    is_ari_replace=True,
+                    replaces_cert_id="",
+                    now=BASE_TIME,
+                )
+
+        # Reserve with request_id and replaces_cert_id, then retry with same request_id.
+        async with store.write() as session:
+            first = await gate.check_and_reserve(
+                session,
+                identifiers,
+                "letsencrypt-prod",
+                is_ari_replace=False,
+                operator_override=True,
+                request_id="req-1",
+                replaces_cert_id="cert-old",
+                now=BASE_TIME,
+            )
+            assert first.request_id == "req-1"
+            assert first.replaces_cert_id == "cert-old"
+
+        async with store.write() as session:
+            reused = await gate.check_and_reserve(
+                session,
+                identifiers,
+                "letsencrypt-prod",
+                is_ari_replace=False,
+                operator_override=False,
+                request_id="req-1",
+                replaces_cert_id=None,
+                now=BASE_TIME + timedelta(minutes=5),
+            )
+            assert reused.id == first.id
+            assert reused.replaces_cert_id is None
+            assert reused.operator_override is True
+
+        async with store.read() as session:
+            rows = list((await session.execute(select(RateLimitBucket))).scalars().all())
+            assert len(rows) == 1
+
+
+async def test_mismatched_ari_exempt_unlinked_reservation_replaced_and_quota_enforced(
+    tmp_path: Path,
+) -> None:
+    gate = RateLimitGate(max_certificates=5, window=timedelta(days=7))
+    identifiers = ["example.com"]
+
+    async with await _create_store(tmp_path) as store:
+        await _seed_order(store, "ord-1")
+        for i in range(5):
+            async with store.write() as session:
+                await gate.check_and_reserve(
+                    session,
+                    identifiers,
+                    "letsencrypt-prod",
+                    is_ari_replace=False,
+                    now=BASE_TIME + timedelta(minutes=i),
+                )
+
+        async with store.write() as session:
+            stale_ari = await gate.check_and_reserve(
+                session,
+                identifiers,
+                "letsencrypt-prod",
+                is_ari_replace=True,
+                request_id="req-1",
+                replaces_cert_id="cert-ari-1",
+                now=BASE_TIME + timedelta(hours=1),
+            )
+            assert stale_ari.ari_exempt is True
+            assert stale_ari.replaces_cert_id == "cert-ari-1"
+
+        # Switching to non-ARI deletes the mismatched unlinked ARI reservation and blocks on full quota.
+        with pytest.raises(RateLimitExceededError) as exc_info:
+            async with store.write() as session:
+                await gate.check_and_reserve(
+                    session,
+                    identifiers,
+                    "letsencrypt-prod",
+                    is_ari_replace=False,
+                    request_id="req-1",
+                    replaces_cert_id=None,
+                    now=BASE_TIME + timedelta(hours=2),
+                )
+        assert exc_info.value.used_count == 5
+
+        async with store.read() as session:
+            # Note: Store.write() rolls back on exception, so verify inside a non-raising check
+            # that stale_ari replacement deletes the stale row when quota allows.
+            assert await session.get(RateLimitBucket, stale_ari.id) is not None
+
+        # After quota expires, switching from ARI to non-ARI replaces the stale row cleanly.
+        async with store.write() as session:
+            non_ari = await gate.check_and_reserve(
+                session,
+                identifiers,
+                "letsencrypt-prod",
+                is_ari_replace=False,
+                request_id="req-1",
+                replaces_cert_id=None,
+                now=BASE_TIME + timedelta(days=8),
+            )
+            assert non_ari.id != stale_ari.id
+            assert non_ari.ari_exempt is False
+            assert non_ari.replaces_cert_id is None
+            assert non_ari.request_id == "req-1"
+
+        async with store.read() as session:
+            assert await session.get(RateLimitBucket, stale_ari.id) is None
