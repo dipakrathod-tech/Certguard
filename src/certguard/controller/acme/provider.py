@@ -25,6 +25,13 @@ _RFC3339_RE = re.compile(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class AcmeSubproblem:
+    error_type: str | None = None
+    detail: str | None = None
+    identifier: str | None = None
+
+
 class AcmeError(Exception):
     """Base error for ACME client and protocol failures."""
 
@@ -36,12 +43,14 @@ class AcmeError(Exception):
         error_type: str | None = None,
         detail: str | None = None,
         retry_after_seconds: float | None = None,
+        subproblems: tuple[AcmeSubproblem, ...] = (),
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.error_type = error_type
         self.detail = detail
         self.retry_after_seconds = retry_after_seconds
+        self.subproblems = tuple(subproblems)
 
 
 class AcmeConfigError(AcmeError):
@@ -62,6 +71,10 @@ class AcmeRateLimitError(AcmeError):
 
 class AcmeUnauthorizedError(AcmeError):
     """Raised when the ACME server rejects a request as unauthorized."""
+
+
+class AcmeAlreadyReplacedError(AcmeError):
+    """Raised when an ACME order attempts to replace an already-replaced certificate."""
 
 
 class AcmeOrderInvalidError(AcmeError):
@@ -205,6 +218,9 @@ def parse_rfc3339_utc(value: str | None) -> datetime | None:
 
 
 class ACMEProvider(Protocol):
+    @property
+    def account_url(self) -> str | None: ...
+
     async def create_account(
         self, contact_emails: Sequence[str], *, terms_of_service_agreed: bool = True
     ) -> AcmeAccount: ...
@@ -235,6 +251,7 @@ class ACMEProvider(Protocol):
 __all__ = [
     "ACMEProvider",
     "AcmeAccount",
+    "AcmeAlreadyReplacedError",
     "AcmeAuthorizationStatus",
     "AcmeBadNonceError",
     "AcmeChallenge",
@@ -248,6 +265,7 @@ __all__ = [
     "AcmeOrderStatus",
     "AcmeProtocolError",
     "AcmeRateLimitError",
+    "AcmeSubproblem",
     "AcmeTransportError",
     "AcmeUnauthorizedError",
     "generate_account_key_pem",

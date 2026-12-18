@@ -19,6 +19,7 @@ import certguard.controller.acme as acme_pkg
 from certguard.controller.acme import (
     ACMEProvider,
     AcmeAccount,
+    AcmeAlreadyReplacedError,
     AcmeBadNonceError,
     AcmeChallenge,
     AcmeChallengeResponse,
@@ -28,6 +29,7 @@ from certguard.controller.acme import (
     AcmeOrder,
     AcmeProtocolError,
     AcmeRateLimitError,
+    AcmeSubproblem,
     AcmeTransportError,
     AcmeUnauthorizedError,
     Rfc8555Client,
@@ -870,3 +872,133 @@ async def test_transport_error_and_client_ownership() -> None:
     )
     await internal_client.aclose()
     assert internal_client._client.is_closed
+
+
+async def test_already_replaced_and_conflict_error_mapping_and_subproblems() -> None:
+    account_key_pem = generate_account_key_pem()
+    response_spec: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=_directory_payload())
+        if request.method == "HEAD":
+            return httpx.Response(204, headers={"Replay-Nonce": "n1"})
+        return httpx.Response(
+            response_spec["status"],
+            headers=response_spec.get(
+                "headers", {"Content-Type": "application/problem+json"}
+            ),
+            json=response_spec["json"],
+        )
+
+    async with Rfc8555Client(
+        DIRECTORY_URL,
+        account_key_pem,
+        account_url=ACCOUNT_URL,
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        response_spec = {
+            "status": 409,
+            "headers": {
+                "Content-Type": "application/problem+json",
+                "Retry-After": "15",
+            },
+            "json": {
+                "type": "urn:ietf:params:acme:error:alreadyReplaced",
+                "detail": "certificate already has a replacement order",
+                "subproblems": [
+                    {
+                        "type": "urn:ietf:params:acme:error:alreadyReplaced",
+                        "detail": "replaced by another order",
+                        "identifier": {"type": "dns", "value": "example.com"},
+                    },
+                    {
+                        "type": "urn:ietf:params:acme:error:rejectedIdentifier",
+                        "detail": "bad host",
+                        "identifier": "bad.example.com",
+                    },
+                    {
+                        "type": 123,
+                        "detail": None,
+                        "identifier": {"type": "dns", "value": ""},
+                    },
+                    "not-a-dict",
+                    42,
+                ],
+            },
+        }
+        with pytest.raises(AcmeAlreadyReplacedError) as replaced_exc:
+            await client.create_order(
+                ["example.com"], replaces_cert_id="cert-id-1"
+            )
+        err = replaced_exc.value
+        assert err.status_code == 409
+        assert err.error_type == "urn:ietf:params:acme:error:alreadyReplaced"
+        assert err.detail == "certificate already has a replacement order"
+        assert err.retry_after_seconds == 15.0
+        assert err.subproblems == (
+            AcmeSubproblem(
+                error_type="urn:ietf:params:acme:error:alreadyReplaced",
+                detail="replaced by another order",
+                identifier="example.com",
+            ),
+            AcmeSubproblem(
+                error_type="urn:ietf:params:acme:error:rejectedIdentifier",
+                detail="bad host",
+                identifier="bad.example.com",
+            ),
+            AcmeSubproblem(error_type=None, detail=None, identifier=None),
+        )
+
+        response_spec = {
+            "status": 409,
+            "json": {
+                "type": "urn:ietf:params:acme:error:conflict",
+                "detail": "Replaces field conflicts with an existing replacement order",
+            },
+        }
+        with pytest.raises(AcmeAlreadyReplacedError) as legacy_exc:
+            await client.create_order(
+                ["example.com"], replaces_cert_id="cert-id-1"
+            )
+        assert legacy_exc.value.status_code == 409
+        assert legacy_exc.value.error_type == "urn:ietf:params:acme:error:conflict"
+        assert legacy_exc.value.subproblems == ()
+
+        response_spec = {
+            "status": 409,
+            "json": {
+                "type": "urn:ietf:params:acme:error:conflict",
+                "detail": "concurrent modification of account state",
+                "subproblems": "malformed-not-a-list",
+            },
+        }
+        with pytest.raises(AcmeError) as plain_exc:
+            await client.create_order(["example.com"])
+        assert type(plain_exc.value) is AcmeError
+        assert plain_exc.value.status_code == 409
+        assert plain_exc.value.subproblems == ()
+
+        response_spec = {
+            "status": 403,
+            "json": {
+                "type": "urn:ietf:params:acme:error:unauthorized",
+                "detail": "account deactivated",
+                "subproblems": [
+                    {
+                        "type": "urn:ietf:params:acme:error:unauthorized",
+                        "detail": "domain blocked",
+                        "identifier": {"type": "dns", "value": "blocked.example.com"},
+                    }
+                ],
+            },
+        }
+        with pytest.raises(AcmeUnauthorizedError) as unauth_exc:
+            await client.create_order(["blocked.example.com"])
+        assert unauth_exc.value.subproblems == (
+            AcmeSubproblem(
+                error_type="urn:ietf:params:acme:error:unauthorized",
+                detail="domain blocked",
+                identifier="blocked.example.com",
+            ),
+        )
