@@ -5,10 +5,11 @@ import hashlib
 import math
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,12 +17,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from certguard.controller.acme.ari import AriCertIdError, compute_cert_id
 from certguard.controller.acme.provider import (
     ACMEProvider,
+    AcmeAlreadyReplacedError,
+    AcmeBadNonceError,
     AcmeChallenge,
     AcmeError,
     AcmeOrder,
     AcmeProtocolError,
+    AcmeRateLimitError,
+    AcmeSubproblem,
 )
-from certguard.controller.acme.ratelimit import RateLimitExceededError, RateLimitGate
+from certguard.controller.acme.ratelimit import (
+    RateLimitExceededError,
+    RateLimitGate,
+    normalize_identifiers,
+)
 from certguard.controller.db.models import (
     AuditLog,
     CertificatePolicy,
@@ -47,6 +56,8 @@ from certguard.controller.dns.solver import (
 )
 
 _AUDIT_ACTOR = "controller:issuance_loop"
+_ERR_ALREADY_REPLACED = "urn:ietf:params:acme:error:alreadyReplaced"
+_REPLACES_REJECTION_STATUSES = frozenset({400, 403, 404, 409})
 _TERMINAL_AUTHZ_STATUSES = frozenset(
     {"valid", "invalid", "deactivated", "expired", "revoked"}
 )
@@ -110,7 +121,60 @@ class _OrderReservation:
     action: str
     bucket_id: str | None = None
     replaces_cert_id: str | None = None
+    replaced_cert_row_id: str | None = None
     is_ari_replace: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _CreateOrderBackoff:
+    attempts: int
+    next_retry_at: datetime
+
+
+def _extract_cert_identifiers(fullchain_pem: str) -> frozenset[str]:
+    try:
+        cert = x509.load_pem_x509_certificate(fullchain_pem.encode("utf-8"))
+        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+        dns_names = san.value.get_values_for_type(x509.DNSName)
+    except (TypeError, ValueError, UnsupportedAlgorithm, UnicodeEncodeError, x509.ExtensionNotFound):
+        return frozenset()
+    normalized = {
+        name.strip().rstrip(".").lower()
+        for name in dns_names
+        if isinstance(name, str) and name.strip().rstrip(".")
+    }
+    return frozenset(normalized)
+
+
+def _is_replaces_rejection(exc: AcmeError) -> bool:
+    if isinstance(exc, AcmeAlreadyReplacedError):
+        return True
+    if exc.error_type == _ERR_ALREADY_REPLACED:
+        return True
+    if exc.status_code in _REPLACES_REJECTION_STATUSES:
+        detail = (exc.detail or "").lower()
+        if "replaces" in detail or "replacement" in detail:
+            return True
+    for sub in exc.subproblems:
+        if sub.error_type == _ERR_ALREADY_REPLACED:
+            return True
+        sub_detail = (sub.detail or "").lower()
+        if "replaces" in sub_detail or "replacement" in sub_detail:
+            return True
+    return False
+
+
+def _serialize_subproblems(
+    subproblems: tuple[AcmeSubproblem, ...],
+) -> list[dict[str, str | None]]:
+    return [
+        {
+            "type": sub.error_type,
+            "detail": sub.detail,
+            "identifier": sub.identifier,
+        }
+        for sub in subproblems
+    ]
 
 
 def _ensure_utc(value: datetime, *, label: str) -> datetime:
@@ -197,13 +261,15 @@ def _caa_checked_log(
 
 async def _resolve_ari_replacement(
     session: AsyncSession,
-    instance_id: str,
+    target: _ReconcileTarget,
+    *,
+    account_url: str | None,
     now: datetime,
-) -> str | None:
+) -> tuple[str, str] | None:
     latest_issued = (
         await session.execute(
             select(IssuedCert)
-            .where(IssuedCert.instance_id == instance_id)
+            .where(IssuedCert.instance_id == target.instance_id)
             .order_by(IssuedCert.created_at.desc(), IssuedCert.id.desc())
             .limit(1)
         )
@@ -212,7 +278,24 @@ async def _resolve_ari_replacement(
         latest_issued is None
         or latest_issued.ari_window_start is None
         or now < latest_issued.ari_window_start
+        or latest_issued.ari_replace_attempted_at is not None
+        or latest_issued.ari_replace_rejected_at is not None
     ):
+        return None
+    if (
+        latest_issued.ca_environment is None
+        or latest_issued.ca_environment != target.ca_environment
+    ):
+        return None
+    if (
+        account_url is None
+        or latest_issued.account_url is None
+        or latest_issued.account_url != account_url
+    ):
+        return None
+    cert_identifiers = _extract_cert_identifiers(latest_issued.fullchain_pem)
+    target_identifiers = set(normalize_identifiers(target.identifiers))
+    if not (cert_identifiers & target_identifiers):
         return None
     existing_replacement = (
         await session.execute(
@@ -223,7 +306,7 @@ async def _resolve_ari_replacement(
     ).scalar_one_or_none()
     if existing_replacement is not None:
         return None
-    return latest_issued.cert_id
+    return latest_issued.id, latest_issued.cert_id
 
 
 class IssuanceLoop:
@@ -241,6 +324,8 @@ class IssuanceLoop:
         caa_resolver: Callable[[str], Awaitable[CaaQueryResponse]] | None = None,
         caa_nameservers: Sequence[str] | None = None,
         poll_interval_seconds: float = 5.0,
+        create_order_backoff_base_seconds: float = 5.0,
+        create_order_backoff_max_seconds: float = 300.0,
         clock: Callable[[], datetime] | None = None,
         on_state_change: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
@@ -259,10 +344,26 @@ class IssuanceLoop:
         self._poll_interval_seconds = _validate_interval(
             poll_interval_seconds, label="poll_interval_seconds"
         )
+        self._create_order_backoff_base_seconds = _validate_interval(
+            create_order_backoff_base_seconds,
+            label="create_order_backoff_base_seconds",
+        )
+        self._create_order_backoff_max_seconds = _validate_interval(
+            create_order_backoff_max_seconds,
+            label="create_order_backoff_max_seconds",
+        )
+        if (
+            self._create_order_backoff_max_seconds
+            < self._create_order_backoff_base_seconds
+        ):
+            raise ValueError(
+                "create_order_backoff_max_seconds must be >= create_order_backoff_base_seconds"
+            )
         self._clock: Callable[[], datetime] = clock if clock is not None else utc_now
         self._on_state_change = on_state_change
         self._wake_event = asyncio.Event()
         self._active_dns_refs: dict[tuple[str, str], DnsRecordRef] = {}
+        self._create_order_backoff: dict[str, _CreateOrderBackoff] = {}
 
     def wake(self) -> None:
         self._wake_event.set()
@@ -292,6 +393,12 @@ class IssuanceLoop:
         now = self._now()
         overrides = frozenset(override_request_ids)
         targets = await self._load_targets()
+        active_request_ids = {target.request_id for target in targets}
+        self._create_order_backoff = {
+            req_id: state
+            for req_id, state in self._create_order_backoff.items()
+            if req_id in active_request_ids
+        }
         counts = _MutableTickCounts()
 
         for target in targets:
@@ -509,6 +616,13 @@ class IssuanceLoop:
         operator_override: bool,
         counts: _MutableTickCounts,
     ) -> tuple[str, AcmeOrder] | None:
+        backoff = self._create_order_backoff.get(target.request_id)
+        if backoff is not None:
+            if operator_override:
+                self._create_order_backoff.pop(target.request_id, None)
+            elif now < backoff.next_retry_at:
+                return None
+
         caa_results: list[CaaPreflightResult] = []
         if target.caa_check_enabled:
             checked = await self._run_caa_checks(target, now=now, counts=counts)
@@ -516,50 +630,81 @@ class IssuanceLoop:
                 return None
             caa_results = checked
 
-        reservation = await self._claim_order_slot(
-            target,
-            caa_results=caa_results,
-            operator_override=operator_override,
-            now=now,
-        )
-        if reservation.action == "skip":
-            return None
-        if reservation.action == "rate_limited":
-            counts.rate_limited += 1
-            return None
-
-        assert reservation.bucket_id is not None
-        try:
-            acme_order = await self._acme.create_order(
-                target.identifiers,
-                replaces_cert_id=reservation.replaces_cert_id,
+        allow_ari_replace = True
+        pending_caa_results: Sequence[CaaPreflightResult] = caa_results
+        while True:
+            reservation = await self._claim_order_slot(
+                target,
+                caa_results=pending_caa_results,
+                operator_override=operator_override,
+                allow_ari_replace=allow_ari_replace,
+                now=now,
             )
-        except AcmeError as exc:
-            async with self._store.write() as session:
-                await self._rate_limit_gate.release_reservation(
-                    session, reservation.bucket_id
+            pending_caa_results = ()
+            if reservation.action == "skip":
+                return None
+            if reservation.action == "rate_limited":
+                counts.rate_limited += 1
+                return None
+
+            assert reservation.bucket_id is not None
+            try:
+                acme_order = await self._acme.create_order(
+                    target.identifiers,
+                    replaces_cert_id=reservation.replaces_cert_id,
                 )
-                instance = await session.get(
-                    ServerCertificateInstance, target.instance_id
+                break
+            except AcmeError as exc:
+                if (
+                    allow_ari_replace
+                    and reservation.is_ari_replace
+                    and _is_replaces_rejection(exc)
+                ):
+                    async with self._store.write() as session:
+                        if reservation.replaced_cert_row_id is not None:
+                            replaced_cert = await session.get(
+                                IssuedCert, reservation.replaced_cert_row_id
+                            )
+                            if replaced_cert is not None:
+                                replaced_cert.ari_replace_rejected_at = now
+                        await self._rate_limit_gate.release_reservation(
+                            session, reservation.bucket_id
+                        )
+                        instance = await session.get(
+                            ServerCertificateInstance, target.instance_id
+                        )
+                        if instance is not None:
+                            instance.last_error = str(exc)
+                        session.add(
+                            _make_audit_log(
+                                entity_type="server_certificate_instance",
+                                entity_id=target.instance_id,
+                                event_type="order_create_failed",
+                                detail={
+                                    "request_id": target.request_id,
+                                    "replaces_cert_id": reservation.replaces_cert_id,
+                                    "replaces_rejected": True,
+                                    "status_code": exc.status_code,
+                                    "error_type": exc.error_type,
+                                    "subproblems": _serialize_subproblems(
+                                        exc.subproblems
+                                    ),
+                                    "error": str(exc),
+                                },
+                                now=now,
+                            )
+                        )
+                    allow_ari_replace = False
+                    continue
+
+                await self._handle_create_order_backoff(
+                    target,
+                    reservation=reservation,
+                    exc=exc,
+                    now=now,
                 )
-                if instance is not None:
-                    instance.last_error = str(exc)
-                session.add(
-                    _make_audit_log(
-                        entity_type="server_certificate_instance",
-                        entity_id=target.instance_id,
-                        event_type="order_create_failed",
-                        detail={
-                            "request_id": target.request_id,
-                            "replaces_cert_id": reservation.replaces_cert_id,
-                            "error_type": exc.error_type,
-                            "error": str(exc),
-                        },
-                        now=now,
-                    )
-                )
-            counts.failed += 1
-            return None
+                counts.failed += 1
+                return None
 
         new_order_id = uuid4().hex
         async with self._store.write() as session:
@@ -596,8 +741,77 @@ class IssuanceLoop:
                     now=now,
                 )
             )
+        self._create_order_backoff.pop(target.request_id, None)
         counts.orders_created += 1
         return new_order_id, acme_order
+
+    async def _handle_create_order_backoff(
+        self,
+        target: _ReconcileTarget,
+        *,
+        reservation: _OrderReservation,
+        exc: AcmeError,
+        now: datetime,
+    ) -> None:
+        assert reservation.bucket_id is not None
+        prev = self._create_order_backoff.get(target.request_id)
+        attempts = (prev.attempts + 1) if prev is not None else 1
+        exp_delay = (
+            min(
+                self._create_order_backoff_base_seconds * (2 ** (attempts - 1)),
+                self._create_order_backoff_max_seconds,
+            )
+            if self._create_order_backoff_base_seconds > 0
+            else 0.0
+        )
+        delay = (
+            max(exp_delay, exc.retry_after_seconds)
+            if exc.retry_after_seconds is not None
+            else exp_delay
+        )
+        next_retry_at = now + timedelta(seconds=delay)
+        clear_attempted = (
+            reservation.is_ari_replace
+            and reservation.replaced_cert_row_id is not None
+            and isinstance(exc, (AcmeBadNonceError, AcmeRateLimitError))
+        )
+
+        async with self._store.write() as session:
+            await self._rate_limit_gate.release_reservation(
+                session, reservation.bucket_id
+            )
+            if clear_attempted and reservation.replaced_cert_row_id is not None:
+                replaced_cert = await session.get(
+                    IssuedCert, reservation.replaced_cert_row_id
+                )
+                if replaced_cert is not None:
+                    replaced_cert.ari_replace_attempted_at = None
+            instance = await session.get(ServerCertificateInstance, target.instance_id)
+            if instance is not None:
+                instance.last_error = str(exc)
+            session.add(
+                _make_audit_log(
+                    entity_type="server_certificate_instance",
+                    entity_id=target.instance_id,
+                    event_type="order_create_failed",
+                    detail={
+                        "request_id": target.request_id,
+                        "replaces_cert_id": reservation.replaces_cert_id,
+                        "replaces_rejected": False,
+                        "status_code": exc.status_code,
+                        "error_type": exc.error_type,
+                        "subproblems": _serialize_subproblems(exc.subproblems),
+                        "backoff_seconds": delay,
+                        "next_retry_at": next_retry_at.isoformat(),
+                        "error": str(exc),
+                    },
+                    now=now,
+                )
+            )
+        self._create_order_backoff[target.request_id] = _CreateOrderBackoff(
+            attempts=attempts,
+            next_retry_at=next_retry_at,
+        )
 
     async def _run_caa_checks(
         self,
@@ -710,8 +924,10 @@ class IssuanceLoop:
         *,
         caa_results: Sequence[CaaPreflightResult],
         operator_override: bool,
+        allow_ari_replace: bool,
         now: datetime,
     ) -> _OrderReservation:
+        account_url = self._acme.account_url
         async with self._store.write() as session:
             existing_order_id = (
                 await session.execute(
@@ -733,9 +949,17 @@ class IssuanceLoop:
                     )
                 )
 
-            replaces_cert_id = await _resolve_ari_replacement(
-                session, target.instance_id, now
-            )
+            cert_row_id: str | None = None
+            replaces_cert_id: str | None = None
+            if allow_ari_replace:
+                resolved = await _resolve_ari_replacement(
+                    session, target, account_url=account_url, now=now
+                )
+                if resolved is not None:
+                    cert_row_id, replaces_cert_id = resolved
+                    latest_issued = await session.get(IssuedCert, cert_row_id)
+                    if latest_issued is not None:
+                        latest_issued.ari_replace_attempted_at = now
             is_ari_replace = replaces_cert_id is not None
 
             try:
@@ -745,6 +969,8 @@ class IssuanceLoop:
                     target.ca_environment,
                     is_ari_replace=is_ari_replace,
                     operator_override=operator_override,
+                    request_id=target.request_id,
+                    replaces_cert_id=replaces_cert_id,
                     now=now,
                 )
             except RateLimitExceededError as exc:
@@ -779,6 +1005,7 @@ class IssuanceLoop:
                 action="reserved",
                 bucket_id=bucket.id,
                 replaces_cert_id=replaces_cert_id,
+                replaced_cert_row_id=cert_row_id,
                 is_ari_replace=is_ari_replace,
             )
 
@@ -898,6 +1125,7 @@ class IssuanceLoop:
         not_after = leaf_cert.not_valid_after_utc
 
         created_issued_cert = False
+        account_url = self._acme.account_url
         async with self._store.write() as session:
             existing_issued = (
                 await session.execute(
@@ -916,6 +1144,8 @@ class IssuanceLoop:
                         leaf_fingerprint_sha256=leaf_fingerprint_sha256,
                         not_after=not_after,
                         fullchain_pem=cert_chain_pem,
+                        ca_environment=target.ca_environment,
+                        account_url=account_url,
                         created_at=now,
                     )
                 )

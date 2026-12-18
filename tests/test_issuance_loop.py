@@ -15,11 +15,16 @@ from sqlalchemy import select
 from certguard.controller.acme.ari import compute_cert_id
 from certguard.controller.acme.provider import (
     AcmeAccount,
+    AcmeAlreadyReplacedError,
+    AcmeBadNonceError,
     AcmeChallenge,
     AcmeChallengeResponse,
     AcmeError,
     AcmeOrder,
     AcmeOrderStatus,
+    AcmeRateLimitError,
+    AcmeSubproblem,
+    AcmeTransportError,
 )
 from certguard.controller.acme.ratelimit import RateLimitGate
 from certguard.controller.db.models import (
@@ -213,9 +218,16 @@ class _FakeOrderState:
 
 
 class _FakeAcme:
-    def __init__(self, store: Store, clock: _MutableClock) -> None:
+    def __init__(
+        self,
+        store: Store,
+        clock: _MutableClock,
+        *,
+        account_url: str | None = "https://acme.test/acct/1",
+    ) -> None:
         self._store = store
         self._clock = clock
+        self._account_url = account_url
         self._next_order = 1
         self._next_serial = 100
         self.orders: dict[str, _FakeOrderState] = {}
@@ -225,9 +237,14 @@ class _FakeAcme:
         self.finalize_calls: list[str] = []
         self.download_calls: list[str] = []
         self.create_order_error: AcmeError | None = None
+        self.create_order_errors: list[AcmeError] = []
         self.auto_ready_on_submit = True
         self.auto_valid_on_finalize = True
         self.invalid_on_submit = False
+
+    @property
+    def account_url(self) -> str | None:
+        return self._account_url
 
     def _assert_unlocked(self) -> None:
         assert not self._store._write_lock.locked()
@@ -238,7 +255,7 @@ class _FakeAcme:
     ) -> AcmeAccount:
         self._assert_unlocked()
         return AcmeAccount(
-            account_url="https://acme.test/acct/1",
+            account_url=self._account_url or "https://acme.test/acct/1",
             status="valid",
             contacts=tuple(contact_emails),
         )
@@ -249,6 +266,8 @@ class _FakeAcme:
         self._assert_unlocked()
         ident_tuple = tuple(identifiers)
         self.create_order_calls.append((ident_tuple, replaces_cert_id))
+        if self.create_order_errors:
+            raise self.create_order_errors.pop(0)
         if self.create_order_error is not None:
             raise self.create_order_error
         order_num = self._next_order
@@ -934,3 +953,572 @@ async def test_run_wakes_and_stops_cleanly(tmp_path: Path) -> None:
         stop_event.set()
         loop.wake()
         await asyncio.wait_for(task, timeout=2.0)
+
+
+async def _seed_ari_predecessor(
+    store: Store,
+    *,
+    now: datetime,
+    cert_identifiers: tuple[str, ...] = ("example.com", "*.example.com"),
+    policy_identifiers: tuple[str, ...] = ("example.com", "*.example.com"),
+    policy_ca_environment: str = "production",
+    cert_ca_environment: str | None = "production",
+    cert_account_url: str | None = "https://acme.test/acct/1",
+    ari_replace_attempted_at: datetime | None = None,
+    ari_replace_rejected_at: datetime | None = None,
+) -> tuple[str, str]:
+    await _seed_instance(
+        store,
+        now=now,
+        identifiers=policy_identifiers,
+        request_id="req-old",
+        generation=1,
+    )
+    async with store.write() as session:
+        policy = await session.get(CertificatePolicy, "pol-1")
+        assert policy is not None
+        policy.ca_environment = policy_ca_environment
+
+        old_pem = _make_leaf_cert_pem(
+            cert_identifiers,
+            serial_number=555,
+            not_before=now - timedelta(days=30),
+            not_after=now + timedelta(days=60),
+        )
+        old_cert_id = compute_cert_id(old_pem)
+        session.add(
+            Order(
+                id="order-old",
+                request_id="req-old",
+                order_url="https://acme.test/order/old",
+                status="valid",
+                replaces_cert_id=None,
+                expires_at=now + timedelta(days=7),
+                certificate_chain_pem=old_pem,
+                created_at=now - timedelta(days=30),
+            )
+        )
+        await session.flush()
+        session.add(
+            IssuedCert(
+                id="cert-old",
+                instance_id="inst-1",
+                order_id="order-old",
+                cert_id=old_cert_id,
+                leaf_fingerprint_sha256="f" * 64,
+                not_after=now + timedelta(days=60),
+                fullchain_pem=old_pem,
+                ari_window_start=now - timedelta(minutes=5),
+                ari_window_end=now + timedelta(days=2),
+                ca_environment=cert_ca_environment,
+                account_url=cert_account_url,
+                ari_replace_attempted_at=ari_replace_attempted_at,
+                ari_replace_rejected_at=ari_replace_rejected_at,
+                created_at=now - timedelta(days=30),
+            )
+        )
+        instance = await session.get(ServerCertificateInstance, "inst-1")
+        assert instance is not None
+        instance.desired_generation = 2
+        session.add(
+            CertificateRequest(
+                id="req-new",
+                instance_id="inst-1",
+                generation=2,
+                csr_pem=_make_csr_pem(policy_identifiers),
+                public_key_spki_sha256="9" * 64,
+                submitted_by_agent_id="agent-1",
+                created_at=now,
+            )
+        )
+    return "cert-old", old_cert_id
+
+
+async def _fill_non_ari_quota(
+    store: Store,
+    gate: RateLimitGate,
+    *,
+    identifiers: tuple[str, ...],
+    ca_environment: str,
+    now: datetime,
+    count: int = 5,
+) -> None:
+    async with store.write() as session:
+        for i in range(count):
+            await gate.check_and_reserve(
+                session,
+                identifiers,
+                ca_environment,
+                is_ari_replace=False,
+                now=now - timedelta(days=1, hours=i),
+            )
+
+
+async def test_already_replaced_409_falls_back_to_non_ari_under_quota(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    clock = _MutableClock(now)
+    async with await _init_store(tmp_path) as store:
+        cert_row_id, old_cert_id = await _seed_ari_predecessor(store, now=now)
+        acme = _FakeAcme(store, clock)
+        acme.create_order_errors.append(
+            AcmeAlreadyReplacedError(
+                "already replaced",
+                status_code=409,
+                error_type="urn:ietf:params:acme:error:alreadyReplaced",
+                detail="certificate already has a replacement order",
+                subproblems=(
+                    AcmeSubproblem(
+                        error_type="urn:ietf:params:acme:error:alreadyReplaced",
+                        detail="replaced earlier",
+                        identifier="example.com",
+                    ),
+                ),
+            )
+        )
+        solver = _FakeSolver(store, propagate=True)
+        loop = IssuanceLoop(store, acme, solver, caa_resolver=_allow_caa, clock=clock)
+
+        summary = await loop.run_once()
+        assert summary.orders_created == 1
+        assert summary.certs_issued == 1
+        assert summary.failed == 0
+        assert summary.rate_limited == 0
+        assert [replaces for _, replaces in acme.create_order_calls] == [
+            old_cert_id,
+            None,
+        ]
+
+        async with store.read() as session:
+            old_cert = await session.get(IssuedCert, cert_row_id)
+            assert old_cert is not None
+            assert old_cert.ari_replace_attempted_at == now
+            assert old_cert.ari_replace_rejected_at == now
+
+            new_order = (
+                await session.execute(select(Order).where(Order.request_id == "req-new"))
+            ).scalar_one()
+            assert new_order.replaces_cert_id is None
+
+            buckets = list(
+                (await session.execute(select(RateLimitBucket))).scalars().all()
+            )
+            assert len(buckets) == 1
+            assert buckets[0].ari_exempt is False
+            assert buckets[0].order_id == new_order.id
+            assert buckets[0].request_id == "req-new"
+            assert buckets[0].replaces_cert_id is None
+
+            new_cert = (
+                await session.execute(
+                    select(IssuedCert).where(IssuedCert.order_id == new_order.id)
+                )
+            ).scalar_one()
+            assert new_cert.ca_environment == "production"
+            assert new_cert.account_url == "https://acme.test/acct/1"
+
+            logs = list((await session.execute(select(AuditLog))).scalars().all())
+            caa_logs = [l for l in logs if l.event_type == "caa_preflight_checked"]
+            assert len(caa_logs) == 2
+            failed_logs = [l for l in logs if l.event_type == "order_create_failed"]
+            assert len(failed_logs) == 1
+            assert failed_logs[0].detail_json["status_code"] == 409
+            assert failed_logs[0].detail_json["replaces_rejected"] is True
+            assert failed_logs[0].detail_json["subproblems"] == [
+                {
+                    "type": "urn:ietf:params:acme:error:alreadyReplaced",
+                    "detail": "replaced earlier",
+                    "identifier": "example.com",
+                }
+            ]
+
+        # Later generation targeting the same rejected predecessor never re-sends replaces.
+        async with store.write() as session:
+            new_cert = (
+                await session.execute(
+                    select(IssuedCert).where(IssuedCert.id != cert_row_id)
+                )
+            ).scalar_one()
+            await session.delete(new_cert)
+            instance = await session.get(ServerCertificateInstance, "inst-1")
+            assert instance is not None
+            instance.desired_generation = 3
+            session.add(
+                CertificateRequest(
+                    id="req-3",
+                    instance_id="inst-1",
+                    generation=3,
+                    csr_pem=_make_csr_pem(("example.com", "*.example.com")),
+                    public_key_spki_sha256="8" * 64,
+                    submitted_by_agent_id="agent-1",
+                    created_at=clock.current + timedelta(minutes=1),
+                )
+            )
+        clock.advance(timedelta(minutes=1))
+        third = await loop.run_once()
+        assert third.orders_created == 1
+        assert acme.create_order_calls[-1][1] is None
+
+
+async def test_already_replaced_409_when_quota_full_blocks_without_retry_loop(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    clock = _MutableClock(now)
+    gate = RateLimitGate(max_certificates=5, window=timedelta(days=7))
+    async with await _init_store(tmp_path) as store:
+        cert_row_id, old_cert_id = await _seed_ari_predecessor(store, now=now)
+        await _fill_non_ari_quota(
+            store,
+            gate,
+            identifiers=("example.com", "*.example.com"),
+            ca_environment="production",
+            now=now,
+        )
+        acme = _FakeAcme(store, clock)
+        acme.create_order_errors.append(
+            AcmeAlreadyReplacedError(
+                "already replaced",
+                status_code=409,
+                error_type="urn:ietf:params:acme:error:alreadyReplaced",
+                detail="already replaced",
+            )
+        )
+        solver = _FakeSolver(store)
+        loop = IssuanceLoop(
+            store,
+            acme,
+            solver,
+            rate_limit_gate=gate,
+            caa_resolver=_allow_caa,
+            clock=clock,
+        )
+
+        first = await loop.run_once()
+        assert first.rate_limited == 1
+        assert first.orders_created == 0
+        assert [replaces for _, replaces in acme.create_order_calls] == [old_cert_id]
+
+        # Subsequent ticks block cleanly without calling create_order again.
+        clock.advance(timedelta(minutes=10))
+        second = await loop.run_once()
+        assert second.rate_limited == 1
+        assert second.orders_created == 0
+        assert len(acme.create_order_calls) == 1
+
+        async with store.read() as session:
+            old_cert = await session.get(IssuedCert, cert_row_id)
+            assert old_cert is not None
+            assert old_cert.ari_replace_rejected_at == now
+            assert (
+                await session.execute(select(Order).where(Order.request_id == "req-new"))
+            ).scalar_one_or_none() is None
+            buckets = list(
+                (await session.execute(select(RateLimitBucket))).scalars().all()
+            )
+            assert len(buckets) == 5
+            assert all(not b.ari_exempt for b in buckets)
+            events = [
+                row.event_type
+                for row in (await session.execute(select(AuditLog))).scalars().all()
+            ]
+            assert "rate_limit_blocked" in events
+
+
+async def test_legacy_conflict_replacement_triggers_same_fallback(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    clock = _MutableClock(now)
+    async with await _init_store(tmp_path) as store:
+        cert_row_id, old_cert_id = await _seed_ari_predecessor(store, now=now)
+        acme = _FakeAcme(store, clock)
+        # Plain AcmeError carrying legacy HTTP 409 conflict + replacement detail.
+        acme.create_order_errors.append(
+            AcmeError(
+                "conflict on replaces",
+                status_code=409,
+                error_type="urn:ietf:params:acme:error:conflict",
+                detail="Replaces certificate already has a replacement order",
+            )
+        )
+        solver = _FakeSolver(store, propagate=True)
+        loop = IssuanceLoop(store, acme, solver, caa_resolver=_allow_caa, clock=clock)
+
+        summary = await loop.run_once()
+        assert summary.orders_created == 1
+        assert summary.certs_issued == 1
+        assert [replaces for _, replaces in acme.create_order_calls] == [
+            old_cert_id,
+            None,
+        ]
+        async with store.read() as session:
+            old_cert = await session.get(IssuedCert, cert_row_id)
+            assert old_cert is not None
+            assert old_cert.ari_replace_rejected_at == now
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "client_account_url"),
+    [
+        ({"policy_ca_environment": "production", "cert_ca_environment": "staging"}, "https://acme.test/acct/1"),
+        ({"cert_account_url": "https://acme.test/acct/other"}, "https://acme.test/acct/1"),
+        ({"cert_ca_environment": None, "cert_account_url": None}, "https://acme.test/acct/1"),
+        ({"cert_identifiers": ("old.example.org",), "policy_identifiers": ("new.example.net",)}, "https://acme.test/acct/1"),
+        ({"cert_account_url": "https://acme.test/acct/1"}, None),
+    ],
+)
+async def test_provenance_and_identifier_overlap_checks_skip_replaces(
+    tmp_path: Path,
+    kwargs: dict[str, object],
+    client_account_url: str | None,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    clock = _MutableClock(now)
+    async with await _init_store(tmp_path) as store:
+        await _seed_ari_predecessor(store, now=now, **kwargs)  # type: ignore[arg-type]
+        acme = _FakeAcme(store, clock, account_url=client_account_url)
+        solver = _FakeSolver(store, propagate=True)
+        loop = IssuanceLoop(store, acme, solver, caa_resolver=_allow_caa, clock=clock)
+
+        summary = await loop.run_once()
+        assert summary.orders_created == 1
+        assert len(acme.create_order_calls) == 1
+        assert acme.create_order_calls[0][1] is None
+
+        async with store.read() as session:
+            bucket = (
+                await session.execute(
+                    select(RateLimitBucket).where(
+                        RateLimitBucket.request_id == "req-new"
+                    )
+                )
+            ).scalar_one()
+            assert bucket.ari_exempt is False
+
+
+async def test_crash_recovery_stale_ari_bucket_and_non_ari_bucket_reuse(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    clock = _MutableClock(now)
+    gate = RateLimitGate(max_certificates=5, window=timedelta(days=7))
+    identifiers = ("example.com", "*.example.com")
+
+    # Scenario A: crash after ARI slot claimed (attempted_at set, unlinked ari_exempt=True bucket).
+    (tmp_path / "ari").mkdir()
+    async with await _init_store(tmp_path / "ari") as store:
+        _, old_cert_id = await _seed_ari_predecessor(
+            store, now=now, ari_replace_attempted_at=now - timedelta(seconds=30)
+        )
+        async with store.write() as session:
+            stale_bucket = await gate.check_and_reserve(
+                session,
+                identifiers,
+                "production",
+                is_ari_replace=True,
+                request_id="req-new",
+                replaces_cert_id=old_cert_id,
+                now=now - timedelta(seconds=30),
+            )
+            stale_id = stale_bucket.id
+
+        acme = _FakeAcme(store, clock)
+        solver = _FakeSolver(store, propagate=True)
+        loop = IssuanceLoop(
+            store, acme, solver, rate_limit_gate=gate, caa_resolver=_allow_caa, clock=clock
+        )
+
+        summary = await loop.run_once()
+        assert summary.orders_created == 1
+        assert acme.create_order_calls == [(identifiers, None)]
+
+        async with store.read() as session:
+            assert await session.get(RateLimitBucket, stale_id) is None
+            buckets = list(
+                (await session.execute(select(RateLimitBucket))).scalars().all()
+            )
+            assert len(buckets) == 1
+            assert buckets[0].ari_exempt is False
+            assert buckets[0].request_id == "req-new"
+            assert buckets[0].order_id is not None
+
+    # Scenario B: crash after non-ARI slot claimed (unlinked ari_exempt=False bucket).
+    (tmp_path / "non_ari").mkdir()
+    async with await _init_store(tmp_path / "non_ari") as store:
+        await _seed_instance(store, now=now, identifiers=identifiers, request_id="req-1")
+        await _fill_non_ari_quota(
+            store, gate, identifiers=identifiers, ca_environment="production", now=now, count=4
+        )
+        async with store.write() as session:
+            existing_bucket = await gate.check_and_reserve(
+                session,
+                identifiers,
+                "production",
+                is_ari_replace=False,
+                request_id="req-1",
+                now=now - timedelta(seconds=10),
+            )
+            existing_id = existing_bucket.id
+
+        acme = _FakeAcme(store, clock)
+        solver = _FakeSolver(store, propagate=True)
+        loop = IssuanceLoop(
+            store, acme, solver, rate_limit_gate=gate, caa_resolver=_allow_caa, clock=clock
+        )
+
+        summary = await loop.run_once()
+        assert summary.orders_created == 1
+        assert summary.rate_limited == 0
+
+        async with store.read() as session:
+            buckets = list(
+                (await session.execute(select(RateLimitBucket))).scalars().all()
+            )
+            assert len(buckets) == 5
+            reused = await session.get(RateLimitBucket, existing_id)
+            assert reused is not None
+            assert reused.order_id is not None
+            assert reused.request_id == "req-1"
+
+
+async def test_create_order_backoff_retry_after_and_attempted_clearing(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    clock = _MutableClock(now)
+
+    async with await _init_store(tmp_path) as store:
+        cert_row_id, old_cert_id = await _seed_ari_predecessor(store, now=now)
+        acme = _FakeAcme(store, clock)
+        solver = _FakeSolver(store, propagate=True)
+
+        with pytest.raises(ValueError):
+            IssuanceLoop(
+                store,
+                acme,
+                solver,
+                create_order_backoff_base_seconds=10.0,
+                create_order_backoff_max_seconds=5.0,
+            )
+
+        loop = IssuanceLoop(
+            store,
+            acme,
+            solver,
+            caa_resolver=_allow_caa,
+            create_order_backoff_base_seconds=5.0,
+            create_order_backoff_max_seconds=15.0,
+            clock=clock,
+        )
+
+        # Attempt 1: 429 with Retry-After=30 clears ari_replace_attempted_at and waits 30s.
+        acme.create_order_errors.append(
+            AcmeRateLimitError(
+                "rate limited",
+                status_code=429,
+                error_type="urn:ietf:params:acme:error:rateLimited",
+                retry_after_seconds=30.0,
+            )
+        )
+        t1 = await loop.run_once()
+        assert t1.failed == 1
+        assert len(acme.create_order_calls) == 1
+        async with store.read() as session:
+            cert = await session.get(IssuedCert, cert_row_id)
+            assert cert is not None
+            assert cert.ari_replace_attempted_at is None
+
+        # Before 30s elapses, retry is skipped.
+        clock.advance(timedelta(seconds=29))
+        skipped = await loop.run_once()
+        assert skipped.failed == 0
+        assert len(acme.create_order_calls) == 1
+
+        # Attempt 2 at +30s: badNonce also clears ari_replace_attempted_at; exp backoff = 10s.
+        clock.advance(timedelta(seconds=1))
+        acme.create_order_errors.append(
+            AcmeBadNonceError(
+                "bad nonce",
+                status_code=400,
+                error_type="urn:ietf:params:acme:error:badNonce",
+            )
+        )
+        t2 = await loop.run_once()
+        assert t2.failed == 1
+        assert acme.create_order_calls[-1][1] == old_cert_id
+        async with store.read() as session:
+            cert = await session.get(IssuedCert, cert_row_id)
+            assert cert is not None
+            assert cert.ari_replace_attempted_at is None
+
+        # Attempt 3 at +10s: transport error keeps ari_replace_attempted_at set; exp backoff capped at 15s.
+        clock.advance(timedelta(seconds=9))
+        assert (await loop.run_once()).failed == 0
+        assert len(acme.create_order_calls) == 2
+
+        clock.advance(timedelta(seconds=1))
+        acme.create_order_errors.append(AcmeTransportError("connection reset"))
+        t3 = await loop.run_once()
+        assert t3.failed == 1
+        assert acme.create_order_calls[-1][1] == old_cert_id
+        async with store.read() as session:
+            cert = await session.get(IssuedCert, cert_row_id)
+            assert cert is not None
+            assert cert.ari_replace_attempted_at == clock.current
+
+        # Attempt 4 skipped at +14s, then bypassed immediately with operator_override and succeeds.
+        clock.advance(timedelta(seconds=14))
+        assert len(acme.create_order_calls) == 3
+        assert (await loop.run_once()).failed == 0
+        assert len(acme.create_order_calls) == 3
+
+        override_ok = await loop.run_once(override_request_ids=("req-new",))
+        assert override_ok.orders_created == 1
+        assert override_ok.certs_issued == 1
+        assert acme.create_order_calls[-1][1] is None
+        assert "req-new" not in loop._create_order_backoff
+
+        async with store.read() as session:
+            failed_logs = list(
+                (
+                    await session.execute(
+                        select(AuditLog)
+                        .where(AuditLog.event_type == "order_create_failed")
+                        .order_by(AuditLog.created_at.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert [log.detail_json["backoff_seconds"] for log in failed_logs] == [
+                30.0,
+                10.0,
+                15.0,
+            ]
+            assert [log.detail_json["status_code"] for log in failed_logs] == [
+                429,
+                400,
+                None,
+            ]
+
+    # Also verify 5xx serverInternal keeps ari_replace_attempted_at set.
+    (tmp_path / "srv500").mkdir()
+    async with await _init_store(tmp_path / "srv500") as store:
+        cert_row_id, _ = await _seed_ari_predecessor(store, now=now)
+        acme = _FakeAcme(store, clock)
+        acme.create_order_errors.append(
+            AcmeError(
+                "server error",
+                status_code=500,
+                error_type="urn:ietf:params:acme:error:serverInternal",
+            )
+        )
+        solver = _FakeSolver(store)
+        loop = IssuanceLoop(store, acme, solver, caa_resolver=_allow_caa, clock=clock)
+        assert (await loop.run_once()).failed == 1
+        async with store.read() as session:
+            cert = await session.get(IssuedCert, cert_row_id)
+            assert cert is not None
+            assert cert.ari_replace_attempted_at == clock.current
