@@ -236,7 +236,6 @@ class CloudflareDnsSolver(ChallengeSolver):
             if cached is not None:
                 return cached
 
-        for candidate in candidates:
             payload = await self._request(
                 "GET",
                 "/zones",
@@ -354,7 +353,7 @@ class CloudflareDnsSolver(ChallengeSolver):
             dns.resolver.NXDOMAIN,
             dns.resolver.NoAnswer,
             dns.resolver.NoNameservers,
-            dns.exception.LifetimeTimeout,
+            dns.exception.Timeout,
         ):
             return []
 
