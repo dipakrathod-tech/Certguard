@@ -442,3 +442,131 @@ async def test_mismatched_ari_exempt_unlinked_reservation_replaced_and_quota_enf
 
         async with store.read() as session:
             assert await session.get(RateLimitBucket, stale_ari.id) is None
+
+
+async def test_stale_unlinked_reservation_not_reused_past_window(
+    tmp_path: Path,
+) -> None:
+    gate = RateLimitGate(max_certificates=5, window=timedelta(days=7))
+    identifiers = ["example.com"]
+
+    async with await _create_store(tmp_path) as store:
+        await _seed_order(store, "ord-1")
+        async with store.write() as session:
+            stale = await gate.check_and_reserve(
+                session,
+                identifiers,
+                "letsencrypt-prod",
+                is_ari_replace=False,
+                request_id="req-1",
+                now=BASE_TIME,
+            )
+
+        for i in range(5):
+            async with store.write() as session:
+                await gate.check_and_reserve(
+                    session,
+                    identifiers,
+                    "letsencrypt-prod",
+                    is_ari_replace=False,
+                    now=BASE_TIME + timedelta(days=8, hours=i),
+                )
+
+        with pytest.raises(RateLimitExceededError) as exc_info:
+            async with store.write() as session:
+                await gate.check_and_reserve(
+                    session,
+                    identifiers,
+                    "letsencrypt-prod",
+                    is_ari_replace=False,
+                    request_id="req-1",
+                    now=BASE_TIME + timedelta(days=8, hours=5),
+                )
+        assert exc_info.value.used_count == 5
+
+        fresh_time = BASE_TIME + timedelta(days=16)
+        async with store.write() as session:
+            fresh = await gate.check_and_reserve(
+                session,
+                identifiers,
+                "letsencrypt-prod",
+                is_ari_replace=False,
+                request_id="req-1",
+                now=fresh_time,
+            )
+            assert fresh.id != stale.id
+            assert fresh.issued_at == fresh_time
+            assert fresh.request_id == "req-1"
+
+        async with store.read() as session:
+            assert await session.get(RateLimitBucket, stale.id) is None
+
+
+@pytest.mark.parametrize(
+    ("old_identifiers", "old_env"),
+    [
+        (["example.com"], "letsencrypt-staging"),
+        (["other.example.com"], "letsencrypt-prod"),
+    ],
+)
+async def test_mismatched_env_or_identifiers_unlinked_reservation_replaced(
+    tmp_path: Path,
+    old_identifiers: list[str],
+    old_env: str,
+) -> None:
+    gate = RateLimitGate(max_certificates=5, window=timedelta(days=7))
+    target_identifiers = ["example.com"]
+    target_env = "letsencrypt-prod"
+
+    async with await _create_store(tmp_path) as store:
+        await _seed_order(store, "ord-1")
+        for i in range(5):
+            async with store.write() as session:
+                await gate.check_and_reserve(
+                    session,
+                    target_identifiers,
+                    target_env,
+                    is_ari_replace=False,
+                    now=BASE_TIME + timedelta(minutes=i),
+                )
+
+        async with store.write() as session:
+            mismatched = await gate.check_and_reserve(
+                session,
+                old_identifiers,
+                old_env,
+                is_ari_replace=False,
+                request_id="req-1",
+                now=BASE_TIME + timedelta(hours=1),
+            )
+
+        with pytest.raises(RateLimitExceededError) as exc_info:
+            async with store.write() as session:
+                await gate.check_and_reserve(
+                    session,
+                    target_identifiers,
+                    target_env,
+                    is_ari_replace=False,
+                    request_id="req-1",
+                    now=BASE_TIME + timedelta(hours=2),
+                )
+        assert exc_info.value.used_count == 5
+
+        fresh_time = BASE_TIME + timedelta(days=8)
+        async with store.write() as session:
+            fresh = await gate.check_and_reserve(
+                session,
+                target_identifiers,
+                target_env,
+                is_ari_replace=False,
+                request_id="req-1",
+                now=fresh_time,
+            )
+            assert fresh.id != mismatched.id
+            assert fresh.identifiers_hash == compute_identifiers_hash(target_identifiers)
+            assert fresh.ca_environment == target_env
+            assert fresh.issued_at == fresh_time
+            assert fresh.request_id == "req-1"
+
+        async with store.read() as session:
+            assert await session.get(RateLimitBucket, mismatched.id) is None
