@@ -768,7 +768,11 @@ class IssuanceLoop:
             if exc.retry_after_seconds is not None
             else exp_delay
         )
-        next_retry_at = now + timedelta(seconds=delay)
+        try:
+            next_retry_at = now + timedelta(seconds=delay)
+        except OverflowError:
+            delay = self._create_order_backoff_max_seconds
+            next_retry_at = now + timedelta(seconds=delay)
         clear_attempted = (
             reservation.is_ari_replace
             and reservation.replaced_cert_row_id is not None

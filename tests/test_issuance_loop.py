@@ -1522,3 +1522,123 @@ async def test_create_order_backoff_retry_after_and_attempted_clearing(
             cert = await session.get(IssuedCert, cert_row_id)
             assert cert is not None
             assert cert.ari_replace_attempted_at == clock.current
+
+
+@pytest.mark.parametrize("retry_after", [1798144552000.0, float("inf")])
+async def test_create_order_backoff_overflow_retry_after_releases_bucket_and_caps(
+    tmp_path: Path,
+    retry_after: float,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    clock = _MutableClock(now)
+    async with await _init_store(tmp_path) as store:
+        await _seed_instance(store, now=now)
+        acme = _FakeAcme(store, clock)
+        acme.create_order_errors.append(
+            AcmeRateLimitError(
+                "rate limited",
+                status_code=429,
+                error_type="urn:ietf:params:acme:error:rateLimited",
+                retry_after_seconds=retry_after,
+            )
+        )
+        solver = _FakeSolver(store, propagate=True)
+        loop = IssuanceLoop(
+            store,
+            acme,
+            solver,
+            caa_resolver=_allow_caa,
+            create_order_backoff_base_seconds=5.0,
+            create_order_backoff_max_seconds=120.0,
+            clock=clock,
+        )
+
+        summary = await loop.run_once()
+        assert summary.failed == 1
+
+        async with store.read() as session:
+            buckets = list(
+                (await session.execute(select(RateLimitBucket))).scalars().all()
+            )
+            assert buckets == []
+            logs = list(
+                (
+                    await session.execute(
+                        select(AuditLog).where(
+                            AuditLog.event_type == "order_create_failed"
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(logs) == 1
+            assert logs[0].detail_json["backoff_seconds"] == 120.0
+            assert (
+                logs[0].detail_json["next_retry_at"]
+                == (now + timedelta(seconds=120.0)).isoformat()
+            )
+
+        clock.advance(timedelta(seconds=119))
+        assert (await loop.run_once()).orders_created == 0
+        clock.advance(timedelta(seconds=1))
+        assert (await loop.run_once()).orders_created == 1
+
+
+async def test_create_order_backoff_respects_large_finite_retry_after(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    clock = _MutableClock(now)
+    async with await _init_store(tmp_path) as store:
+        await _seed_instance(store, now=now)
+        acme = _FakeAcme(store, clock)
+        acme.create_order_errors.append(
+            AcmeRateLimitError(
+                "rate limited",
+                status_code=429,
+                error_type="urn:ietf:params:acme:error:rateLimited",
+                retry_after_seconds=3600.0,
+            )
+        )
+        solver = _FakeSolver(store, propagate=True)
+        loop = IssuanceLoop(
+            store,
+            acme,
+            solver,
+            caa_resolver=_allow_caa,
+            create_order_backoff_base_seconds=5.0,
+            create_order_backoff_max_seconds=120.0,
+            clock=clock,
+        )
+
+        summary = await loop.run_once()
+        assert summary.failed == 1
+
+        async with store.read() as session:
+            buckets = list(
+                (await session.execute(select(RateLimitBucket))).scalars().all()
+            )
+            assert buckets == []
+            logs = list(
+                (
+                    await session.execute(
+                        select(AuditLog).where(
+                            AuditLog.event_type == "order_create_failed"
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(logs) == 1
+            assert logs[0].detail_json["backoff_seconds"] == 3600.0
+            assert (
+                logs[0].detail_json["next_retry_at"]
+                == (now + timedelta(seconds=3600.0)).isoformat()
+            )
+
+        clock.advance(timedelta(seconds=3599))
+        assert (await loop.run_once()).orders_created == 0
+        clock.advance(timedelta(seconds=1))
+        assert (await loop.run_once()).orders_created == 1
