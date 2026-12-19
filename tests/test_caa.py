@@ -145,9 +145,58 @@ async def test_parent_walk_skips_iodef_only_child() -> None:
     )
     result = await check_caa_preflight("app.example.com", resolver=resolver)
     assert result.allowed is True
-    assert result.matched_domain == "example.com"
-    assert result.effective_tag == "issue"
-    assert queries == ["app.example.com", "example.com"]
+    assert result.matched_domain == "app.example.com"
+    assert result.effective_tag is None
+    assert len(result.records) == 1
+    assert result.guidance == ()
+    assert result.reason is None
+    assert queries == ["app.example.com"]
+
+@pytest.mark.parametrize(
+    ("identifier", "child_record", "parent_record"),
+    [
+        (
+            "app.example.com",
+            (0, "iodef", "mailto:sec@example.com"),
+            (0, "issue", ";"),
+        ),
+        (
+            "app.example.com",
+            (0, "futuretag", "value"),
+            (0, "issue", "digicert.com"),
+        ),
+        (
+            "app.example.com",
+            (0, "issuewild", "digicert.com"),
+            (0, "issue", "digicert.com"),
+        ),
+        (
+            "*.app.example.com",
+            (0, "iodef", "mailto:sec@example.com"),
+            (0, "issuewild", ";"),
+        ),
+    ],
+)
+async def test_tree_climb_stops_at_first_non_empty_caa_rrset(
+    identifier: str,
+    child_record: tuple[int, str, str],
+    parent_record: tuple[int, str, str],
+) -> None:
+    queries, resolver = _make_resolver(
+        {
+            "app.example.com": CaaQueryResponse(records=(child_record,)),
+            "example.com": CaaQueryResponse(records=(parent_record,)),
+        }
+    )
+    result = await check_caa_preflight(identifier, resolver=resolver)
+    assert result.allowed is True
+    assert result.matched_domain == "app.example.com"
+    assert result.effective_tag is None
+    assert len(result.records) == 1
+    assert result.guidance == ()
+    assert result.reason is None
+    assert queries == ["app.example.com"]
+
 
 
 async def test_cname_follow_and_fallback_to_original_parent() -> None:
