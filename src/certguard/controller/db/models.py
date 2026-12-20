@@ -302,6 +302,8 @@ class Challenge(Base):
     token: Mapped[str] = mapped_column(String(255), nullable=False)
     dns_record_name: Mapped[str] = mapped_column(String(255), nullable=False)
     dns_record_value: Mapped[str] = mapped_column(String(255), nullable=False)
+    dns_zone_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    dns_record_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(

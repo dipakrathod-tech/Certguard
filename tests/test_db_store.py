@@ -334,6 +334,149 @@ def test_migration_0002_preserves_existing_rows_and_roundtrips(tmp_path: Path) -
         assert cert_row == (None, None)
 
 
+def test_migration_0003_preserves_existing_rows_and_roundtrips(tmp_path: Path) -> None:
+    db_path = tmp_path / "upgrade_0003.db"
+    cfg = _alembic_config(db_path)
+    command.upgrade(cfg, "0002_ari_provenance_and_replace_state")
+
+    now_iso = "2026-12-24 18:00:00+00:00"
+    later_iso = "2027-03-24 18:00:00+00:00"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute(
+            """
+            INSERT INTO certificate_policies (
+                id, identifiers, ca_environment, challenge_method,
+                delegated_cname_target, key_algorithm, rekey, caa_check_enabled,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "pol-1",
+                '["example.com"]',
+                "letsencrypt-staging",
+                "dns-01",
+                "acme.delegated.example",
+                "ecdsa-p256",
+                1,
+                1,
+                now_iso,
+                now_iso,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO agents (
+                id, hostname, mtls_fingerprint, cert_not_after,
+                supported_adapters, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "agent-1",
+                "agent-1.example.internal",
+                "a" * 64,
+                later_iso,
+                '["nginx"]',
+                now_iso,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO server_certificate_instances (
+                id, policy_id, agent_id, desired_generation, deployment_epoch,
+                observed_generation, last_attempted_epoch, listen_address,
+                listen_port, sni_hostname, adapter, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "inst-1",
+                "pol-1",
+                "agent-1",
+                1,
+                0,
+                0,
+                0,
+                "0.0.0.0",
+                443,
+                "example.com",
+                "nginx",
+                now_iso,
+                now_iso,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO certificate_requests (
+                id, instance_id, generation, csr_pem,
+                public_key_spki_sha256, submitted_by_agent_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "req-1",
+                "inst-1",
+                1,
+                "-----BEGIN CERTIFICATE REQUEST-----\nMIIB\n-----END CERTIFICATE REQUEST-----\n",
+                "b" * 64,
+                "agent-1",
+                now_iso,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO orders (id, request_id, order_url, status, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            ("ord-1", "req-1", "https://acme.example/order/1", "pending", now_iso),
+        )
+        conn.execute(
+            """
+            INSERT INTO challenges (
+                id, order_id, identifier, challenge_type, token,
+                dns_record_name, dns_record_value, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "chal-1",
+                "ord-1",
+                "example.com",
+                "dns-01",
+                "tok-1",
+                "_acme-challenge.auth.example.net",
+                "val-1",
+                "processing",
+                now_iso,
+            ),
+        )
+        conn.commit()
+
+    command.upgrade(cfg, "head")
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT dns_record_name, dns_record_value, status, dns_zone_id, dns_record_id
+            FROM challenges WHERE id = 'chal-1'
+            """
+        ).fetchone()
+        assert row == ("_acme-challenge.auth.example.net", "val-1", "processing", None, None)
+
+    command.downgrade(cfg, "0002_ari_provenance_and_replace_state")
+    with sqlite3.connect(db_path) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(challenges)").fetchall()}
+        assert "dns_zone_id" not in cols
+        assert "dns_record_id" not in cols
+        assert (
+            conn.execute("SELECT id, status FROM challenges WHERE id = 'chal-1'").fetchone()
+            == ("chal-1", "processing")
+        )
+
+    command.upgrade(cfg, "head")
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT dns_zone_id, dns_record_id FROM challenges WHERE id = 'chal-1'"
+        ).fetchone()
+        assert row == (None, None)
+
+
 def test_alembic_uses_database_url_env_when_config_is_default(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
