@@ -265,8 +265,17 @@ class AriLoop:
                 latest = (
                     await session.execute(
                         select(IssuedCert)
+                        .join(Order, IssuedCert.order_id == Order.id)
+                        .join(
+                            CertificateRequest,
+                            Order.request_id == CertificateRequest.id,
+                        )
                         .where(IssuedCert.instance_id == instance.id)
-                        .order_by(IssuedCert.created_at.desc(), IssuedCert.id.desc())
+                        .order_by(
+                            CertificateRequest.generation.desc(),
+                            IssuedCert.created_at.desc(),
+                            IssuedCert.id.desc(),
+                        )
                         .limit(1)
                     )
                 ).scalar_one_or_none()
@@ -341,7 +350,11 @@ class AriLoop:
                             Order.request_id == CertificateRequest.id,
                         )
                         .where(IssuedCert.instance_id == instance.id)
-                        .order_by(IssuedCert.created_at.desc(), IssuedCert.id.desc())
+                        .order_by(
+                            CertificateRequest.generation.desc(),
+                            IssuedCert.created_at.desc(),
+                            IssuedCert.id.desc(),
+                        )
                         .limit(1)
                     )
                 ).first()
