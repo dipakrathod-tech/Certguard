@@ -1895,3 +1895,145 @@ async def test_caa_preflight_uses_acme_account_url_when_expected_account_uri_omi
         summary = await loop.run_once()
         assert summary.caa_blocked == 0
         assert summary.orders_created == 1
+
+
+async def test_cleanup_failure_retries_mid_order_and_post_issuance(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    clock = _MutableClock(now)
+    async with await _init_store(tmp_path) as store:
+        await _seed_instance(
+            store,
+            now=now,
+            identifiers=("example.com", "*.example.com"),
+        )
+        acme = _FakeAcme(store, clock)
+        solver = _FakeSolver(store, propagate=True)
+        propagated_values: set[str] = set()
+
+        async def selective_verify(record_name: str, record_value: str) -> bool:
+            solver._assert_unlocked()
+            solver.verified.append((record_name, record_value))
+            return record_value in propagated_values
+
+        solver.verify_propagation = selective_verify  # type: ignore[method-assign]
+        solver.fail_cleanup = True
+
+        loop = IssuanceLoop(store, acme, solver, caa_resolver=_allow_caa, clock=clock)
+
+        # Tick 1: first challenge propagates and validates; second stays pending; cleanup fails.
+        propagated_values.add("val-1-0")
+        tick1 = await loop.run_once()
+        assert tick1.orders_created == 1
+        assert tick1.waiting_dns == 1
+        assert len(solver.cleaned) == 0
+        assert len(solver.records) == 2
+
+        async with store.read() as session:
+            fail_logs = list(
+                (
+                    await session.execute(
+                        select(AuditLog).where(
+                            AuditLog.event_type == "dns_cleanup_failed"
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(fail_logs) == 1
+
+        # Tick 2: cleanup succeeds mid-order while second challenge is still waiting on DNS.
+        solver.fail_cleanup = False
+        clock.advance(timedelta(seconds=5))
+        tick2 = await loop.run_once()
+        assert tick2.waiting_dns == 1
+        assert len(solver.cleaned) == 1
+        assert solver.cleaned[0].record_value == "val-1-0"
+        assert len(solver.records) == 1
+
+        async with store.read() as session:
+            ch1 = (
+                await session.execute(
+                    select(Challenge).where(Challenge.identifier == "example.com")
+                )
+            ).scalar_one()
+            assert ch1.dns_zone_id is None
+            assert ch1.dns_record_id is None
+
+        # Tick 3: second challenge propagates and cert issues, but cleanup fails post-issuance.
+        propagated_values.add("val-1-1")
+        solver.fail_cleanup = True
+        clock.advance(timedelta(seconds=5))
+        tick3 = await loop.run_once()
+        assert tick3.certs_issued == 1
+        assert len(solver.cleaned) == 1
+        assert len(solver.records) == 1
+
+        async with store.read() as session:
+            ch2 = (
+                await session.execute(
+                    select(Challenge).where(Challenge.identifier == "*.example.com")
+                )
+            ).scalar_one()
+            assert ch2.dns_zone_id == "zone-1"
+            assert ch2.dns_record_id is not None
+
+        # Tick 4: post-issuance retry cleans up the persisted record ref even with no open target.
+        solver.fail_cleanup = False
+        clock.advance(timedelta(seconds=5))
+        tick4 = await loop.run_once()
+        assert tick4.processed_requests == 0
+        assert len(solver.cleaned) == 2
+        assert solver.records == {}
+
+        async with store.read() as session:
+            ch_rows = list((await session.execute(select(Challenge))).scalars().all())
+            assert all(ch.dns_zone_id is None and ch.dns_record_id is None for ch in ch_rows)
+
+
+async def test_restart_while_processing_cleans_persisted_dns_ref_on_valid_order(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    clock = _MutableClock(now)
+    async with await _init_store(tmp_path) as store:
+        await _seed_instance(store, now=now, identifiers=("example.com",))
+        acme = _FakeAcme(store, clock)
+        acme.auto_ready_on_submit = False
+        solver = _FakeSolver(store, propagate=True)
+        loop1 = IssuanceLoop(store, acme, solver, caa_resolver=_allow_caa, clock=clock)
+
+        tick1 = await loop1.run_once()
+        assert tick1.orders_created == 1
+        assert tick1.waiting_ca == 1
+        assert len(solver.records) == 1
+        assert solver.cleaned == []
+
+        # CA transitions challenge and order to valid while controller is down.
+        state = next(iter(acme.orders.values()))
+        state.challenges["example.com"]["status"] = "valid"
+        state.challenges["example.com"]["authorization_status"] = "valid"
+        cert_url = f"{state.order_url}/cert"
+        acme.certs[cert_url] = _make_leaf_cert_pem(
+            ("example.com",),
+            serial_number=4001,
+            not_before=now - timedelta(minutes=5),
+            not_after=now + timedelta(days=90),
+        )
+        state.certificate_url = cert_url
+        state.status = "valid"
+
+        # Restart with a fresh IssuanceLoop (empty _active_dns_refs).
+        loop2 = IssuanceLoop(store, acme, solver, caa_resolver=_allow_caa, clock=clock)
+        clock.advance(timedelta(seconds=5))
+        tick2 = await loop2.run_once()
+        assert tick2.certs_issued == 1
+        assert len(solver.cleaned) == 1
+        assert solver.records == {}
+
+        async with store.read() as session:
+            ch = (await session.execute(select(Challenge))).scalar_one()
+            assert ch.dns_zone_id is None
+            assert ch.dns_record_id is None
