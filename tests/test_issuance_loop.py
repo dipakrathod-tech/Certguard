@@ -1859,3 +1859,39 @@ async def test_ari_replacement_prefers_higher_generation_over_random_id_on_tied_
         summary = await loop.run_once()
         assert summary.orders_created == 1
         assert [replaces for _, replaces in acme.create_order_calls] == [gen2_cert_id]
+
+
+async def test_caa_preflight_uses_acme_account_url_when_expected_account_uri_omitted(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    clock = _MutableClock(now)
+    async with await _init_store(tmp_path) as store:
+        await _seed_instance(store, now=now, caa_check_enabled=True)
+        acme = _FakeAcme(store, clock, account_url="https://acme.test/acct/1")
+        solver = _FakeSolver(store, propagate=True)
+
+        async def caa_resolver(_domain: str) -> CaaQueryResponse:
+            return CaaQueryResponse(
+                records=(
+                    (0, "issue", "letsencrypt.org; accounturi=https://acme.test/acct/1"),
+                    (
+                        0,
+                        "issuewild",
+                        "letsencrypt.org; accounturi=https://acme.test/acct/1",
+                    ),
+                ),
+                dnssec_authenticated=True,
+            )
+
+        loop = IssuanceLoop(
+            store,
+            acme,
+            solver,
+            caa_resolver=caa_resolver,
+            clock=clock,
+        )
+
+        summary = await loop.run_once()
+        assert summary.caa_blocked == 0
+        assert summary.orders_created == 1
