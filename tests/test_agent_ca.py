@@ -4,7 +4,7 @@ import base64
 import hashlib
 import re
 from collections.abc import Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from cryptography import x509
@@ -27,11 +27,11 @@ from certguard.controller.crypto import (
     cert_fingerprint_sha256,
 )
 
-BASE_NOW = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+BASE_NOW = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
 
 
-def _generate_ec_key(curve: ec.EllipticCurve = ec.SECP256R1()) -> ec.EllipticCurvePrivateKey:
-    return ec.generate_private_key(curve)
+def _generate_ec_key(curve: ec.EllipticCurve | None = None) -> ec.EllipticCurvePrivateKey:
+    return ec.generate_private_key(curve if curve is not None else ec.SECP256R1())
 
 
 def _make_csr_pem(
@@ -240,7 +240,7 @@ def test_sign_ecdsa_and_rsa_csrs_and_verify() -> None:
         assert cert_fingerprint_sha256(issued.cert_der) == expected_fp
         assert re.fullmatch(r"[0-9a-f]{64}", issued.fingerprint_sha256)
         assert issued.not_after == BASE_NOW + timedelta(days=30)
-        assert issued.not_after.tzinfo == timezone.utc
+        assert issued.not_after.tzinfo == UTC
         assert issued.agent_id == agent_id
 
         verified = ca.verify_session_cert(issued.cert_der, now=BASE_NOW + timedelta(days=1))

@@ -4,7 +4,7 @@ import base64
 import hashlib
 import json
 import ssl
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from typing import Any
 
@@ -17,7 +17,6 @@ from cryptography.x509.oid import NameOID
 
 import certguard.controller.acme as acme_pkg
 from certguard.controller.acme import (
-    ACMEProvider,
     AcmeAccount,
     AcmeAlreadyReplacedError,
     AcmeBadNonceError,
@@ -28,6 +27,7 @@ from certguard.controller.acme import (
     AcmeError,
     AcmeOrder,
     AcmeProtocolError,
+    ACMEProvider,
     AcmeRateLimitError,
     AcmeSubproblem,
     AcmeTransportError,
@@ -139,7 +139,7 @@ def _make_csr(common_name: str, sans: list[str]) -> tuple[bytes, bytes]:
 
 def _make_self_signed_cert(common_name: str) -> tuple[bytes, bytes]:
     key = ec.generate_private_key(ec.SECP256R1())
-    now = datetime.now(timezone.utc).replace(microsecond=0)
+    now = datetime.now(UTC).replace(microsecond=0)
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
     cert = (
         x509.CertificateBuilder()
@@ -178,7 +178,7 @@ def test_package_exports_exclude_ari_and_ratelimit() -> None:
 
 
 def test_parse_retry_after_and_rfc3339_helpers() -> None:
-    now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=UTC)
     assert parse_retry_after(None, now=now) is None
     assert parse_retry_after("", now=now) is None
     assert parse_retry_after("   ", now=now) is None
@@ -197,13 +197,13 @@ def test_parse_retry_after_and_rfc3339_helpers() -> None:
     assert parse_rfc3339_utc(None) is None
     assert parse_rfc3339_utc("") is None
     assert parse_rfc3339_utc("2026-12-25T01:02:03Z") == datetime(
-        2026, 12, 25, 1, 2, 3, tzinfo=timezone.utc
+        2026, 12, 25, 1, 2, 3, tzinfo=UTC
     )
     assert parse_rfc3339_utc("2026-12-25T03:02:03+02:00") == datetime(
-        2026, 12, 25, 1, 2, 3, tzinfo=timezone.utc
+        2026, 12, 25, 1, 2, 3, tzinfo=UTC
     )
     assert parse_rfc3339_utc("2026-12-25T01:02:03.123456789Z") == datetime(
-        2026, 12, 25, 1, 2, 3, 123456, tzinfo=timezone.utc
+        2026, 12, 25, 1, 2, 3, 123456, tzinfo=UTC
     )
     with pytest.raises(AcmeProtocolError):
         parse_rfc3339_utc("2026-12-25T01:02:03")
@@ -491,7 +491,7 @@ async def test_full_issuance_and_revocation_flow_verifies_jws_and_thumbprint() -
             authorizations=(AUTHZ_APEX_URL, AUTHZ_WILDCARD_URL),
             finalize_url=FINALIZE_URL,
             certificate_url=None,
-            expires_at=datetime(2027, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+            expires_at=datetime(2027, 1, 1, 0, 0, 0, tzinfo=UTC),
             replaces_cert_id="cert-id-abc.123",
             retry_after_seconds=5.0,
             error=None,
@@ -667,7 +667,7 @@ async def test_bad_nonce_exhaustion_raises() -> None:
         ("120", 120.0, 120.0),
         (
             format_datetime(
-                datetime.now(timezone.utc) + timedelta(seconds=60), usegmt=True
+                datetime.now(UTC) + timedelta(seconds=60), usegmt=True
             ),
             55.0,
             61.0,
