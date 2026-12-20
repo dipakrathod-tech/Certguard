@@ -58,6 +58,13 @@ from certguard.controller.dns.solver import (
 _AUDIT_ACTOR = "controller:issuance_loop"
 _ERR_ALREADY_REPLACED = "urn:ietf:params:acme:error:alreadyReplaced"
 _REPLACES_REJECTION_STATUSES = frozenset({400, 403, 404, 409})
+_REPLACES_DETAIL_ERROR_TYPES = frozenset(
+    {
+        None,
+        "urn:ietf:params:acme:error:malformed",
+        "urn:ietf:params:acme:error:conflict",
+    }
+)
 _TERMINAL_AUTHZ_STATUSES = frozenset(
     {"valid", "invalid", "deactivated", "expired", "revoked"}
 )
@@ -151,16 +158,19 @@ def _is_replaces_rejection(exc: AcmeError) -> bool:
         return True
     if exc.error_type == _ERR_ALREADY_REPLACED:
         return True
-    if exc.status_code in _REPLACES_REJECTION_STATUSES:
+    if exc.status_code not in _REPLACES_REJECTION_STATUSES:
+        return False
+    if exc.error_type in _REPLACES_DETAIL_ERROR_TYPES:
         detail = (exc.detail or "").lower()
         if "replaces" in detail or "replacement" in detail:
             return True
     for sub in exc.subproblems:
         if sub.error_type == _ERR_ALREADY_REPLACED:
             return True
-        sub_detail = (sub.detail or "").lower()
-        if "replaces" in sub_detail or "replacement" in sub_detail:
-            return True
+        if sub.error_type in _REPLACES_DETAIL_ERROR_TYPES:
+            sub_detail = (sub.detail or "").lower()
+            if "replaces" in sub_detail or "replacement" in sub_detail:
+                return True
     return False
 
 
