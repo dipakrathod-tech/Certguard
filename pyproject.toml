@@ -12,9 +12,12 @@ dependencies = [
     "alembic>=1.14",
     "cryptography>=44.0",
     "dnspython>=2.7",
+    "fastapi>=0.115",
     "httpx>=0.28",
     "pydantic>=2.10",
     "sqlalchemy[asyncio]>=2.0.36,<2.1",
+    "uvicorn>=0.34",
+    "websockets>=14.0",
 ]
 
 [dependency-groups]
@@ -30,6 +33,7 @@ dev = [
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = ["pebble: Pebble end-to-end integration tests"]
 
 [project.scripts]
 certguard = "certguard:main"
