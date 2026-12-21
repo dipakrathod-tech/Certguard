@@ -1196,8 +1196,11 @@ class IssuanceLoop:
                 instance = await session.get(
                     ServerCertificateInstance, target.instance_id
                 )
+                deployment_epoch: int | None = None
                 if instance is not None:
                     instance.last_error = None
+                    instance.deployment_epoch += 1
+                    deployment_epoch = instance.deployment_epoch
                 session.add(
                     _make_audit_log(
                         entity_type="server_certificate_instance",
@@ -1209,6 +1212,7 @@ class IssuanceLoop:
                             "cert_id": cert_id,
                             "leaf_fingerprint_sha256": leaf_fingerprint_sha256,
                             "not_after": not_after.isoformat(),
+                            "deployment_epoch": deployment_epoch,
                         },
                         now=now,
                     )
