@@ -407,3 +407,226 @@ async def test_recover_in_progress_commits_or_rolls_back(tmp_path: Path) -> None
     assert restarted2.load_state("inst-rec").in_progress_epoch is None
     assert restarted2.load_state("inst-rec").last_attempted_epoch == 3
     assert not (store.instance_dir("inst-rec") / "pending" / "gen-2").exists()
+
+
+async def test_apply_deploy_does_not_mutate_active_release_and_rejects_expired_cert(
+    tmp_path: Path,
+) -> None:
+    store = InstanceStore(tmp_path)
+    adapter = _FakeAdapter(validate_ok=True)
+    csr = store.prepare_csr(
+        "inst-safe",
+        CsrDirective(
+            generation=1,
+            identifiers=("example.com",),
+            key_algorithm="ecdsa-p256",
+            rekey=True,
+        ),
+    )
+    cert_pem, fp1, _ = _sign_csr(csr.csr_pem)
+    served = [fp1]
+    ok = await store.apply_deploy(
+        "inst-safe",
+        DeployDirective(
+            generation=1,
+            deployment_epoch=1,
+            revision="gen-1-r1",
+            fullchain_pem=cert_pem,
+            adapter="nginx",
+            listen_address="127.0.0.1",
+            listen_port=443,
+            sni_hostname="example.com",
+        ),
+        adapter,
+        _make_probe(served),
+    )
+    assert ok.outcome == "verified"
+
+    meta_path = store.instance_dir("inst-safe") / "releases" / "gen-1-r1" / "metadata.json"
+    orig_meta_bytes = meta_path.read_bytes()
+    fail_adapter = _FakeAdapter(validate_ok=False)
+    retry = await store.apply_deploy(
+        "inst-safe",
+        DeployDirective(
+            generation=1,
+            deployment_epoch=2,
+            revision="gen-1-r1",
+            fullchain_pem=cert_pem,
+            adapter="nginx",
+            listen_address="127.0.0.1",
+            listen_port=443,
+            sni_hostname="example.com",
+        ),
+        fail_adapter,
+        _make_probe(served),
+    )
+    assert retry.outcome == "rejected_validation"
+    assert meta_path.read_bytes() == orig_meta_bytes
+
+    # Expired cert must be rejected up front before staging/reload.
+    csr2 = store.prepare_csr(
+        "inst-exp",
+        CsrDirective(
+            generation=1,
+            identifiers=("exp.example.com",),
+            key_algorithm="ecdsa-p256",
+            rekey=True,
+        ),
+    )
+    raw_csr = x509.load_pem_x509_csr(csr2.csr_pem.encode("ascii"))
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    now = datetime.now(UTC).replace(microsecond=0)
+    expired_pem = (
+        x509.CertificateBuilder()
+        .subject_name(raw_csr.subject)
+        .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "CA")]))
+        .public_key(raw_csr.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=10))
+        .not_valid_after(now - timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName("exp.example.com")]),
+            critical=False,
+        )
+        .sign(ca_key, hashes.SHA256())
+        .public_bytes(serialization.Encoding.PEM)
+        .decode("ascii")
+    )
+    exp_adapter = _FakeAdapter(validate_ok=True)
+    res = await store.apply_deploy(
+        "inst-exp",
+        DeployDirective(
+            generation=1,
+            deployment_epoch=1,
+            revision="gen-1-exp",
+            fullchain_pem=expired_pem,
+            adapter="nginx",
+            listen_address="127.0.0.1",
+            listen_port=443,
+            sni_hostname="exp.example.com",
+        ),
+        exp_adapter,
+        _make_probe(served),
+    )
+    assert res.outcome == "rejected_validation"
+    assert exp_adapter.validate_calls == 0
+    assert exp_adapter.reload_calls == 0
+
+
+async def test_durable_pending_report_recovery_adapter_and_multi_san_probe(
+    tmp_path: Path,
+) -> None:
+    store = InstanceStore(tmp_path)
+    adapter = _FakeAdapter(validate_ok=True)
+    csr = store.prepare_csr(
+        "inst-dur",
+        CsrDirective(
+            generation=1,
+            identifiers=("a.example.com", "b.example.com"),
+            key_algorithm="ecdsa-p256",
+            rekey=True,
+        ),
+    )
+    cert_pem, fp1, _ = _sign_csr(csr.csr_pem)
+    served = [fp1]
+    res = await store.apply_deploy(
+        "inst-dur",
+        DeployDirective(
+            generation=1,
+            deployment_epoch=1,
+            revision="gen-1-dur",
+            fullchain_pem=cert_pem,
+            adapter="nginx",
+            listen_address="127.0.0.1",
+            listen_port=443,
+            sni_hostname="a.example.com",
+        ),
+        adapter,
+        _make_probe(served),
+    )
+    assert res.outcome == "verified"
+
+    # Durable pending_report survives restart and clears only on matching epoch.
+    restarted = InstanceStore(tmp_path)
+    pending = restarted.list_pending_reports()
+    assert len(pending) == 1
+    assert pending[0].instance_id == "inst-dur"
+    assert pending[0].deployment_epoch == 1
+    assert pending[0].outcome == "verified"
+    assert restarted.clear_pending_report("inst-dur", 99) is False
+    assert len(restarted.list_pending_reports()) == 1
+    assert restarted.clear_pending_report("inst-dur", 1) is True
+    assert restarted.list_pending_reports() == ()
+
+    # get_recovery_adapter resolves persisted adapter metadata (or None when missing).
+    assert restarted.get_recovery_adapter("inst-dur") == "nginx"
+    assert restarted.get_recovery_adapter("inst-missing") is None
+
+    # recover_in_progress passes full SAN list from pending/gen-<gen>/csr.json.
+    csr2 = restarted.prepare_csr(
+        "inst-dur",
+        CsrDirective(
+            generation=2,
+            identifiers=("a.example.com", "b.example.com"),
+            key_algorithm="ecdsa-p256",
+            rekey=True,
+        ),
+    )
+    cert2_pem, fp2, not_after2 = _sign_csr(csr2.csr_pem)
+    rel2 = restarted.instance_dir("inst-dur") / "releases" / "gen-2-dur"
+    rel2.mkdir(parents=True)
+    import json
+
+    (rel2 / "metadata.json").write_text(
+        json.dumps(
+            {
+                "instance_id": "inst-dur",
+                "generation": 2,
+                "deployment_epoch": 2,
+                "revision": "gen-2-dur",
+                "leaf_fingerprint_sha256": fp2,
+                "not_after": not_after2.isoformat(),
+                "adapter": "nginx",
+                "listen_address": "127.0.0.1",
+                "listen_port": 443,
+                "sni_hostname": "a.example.com",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (rel2 / "fullchain.crt").write_text(cert2_pem, encoding="utf-8")
+    current = restarted.instance_dir("inst-dur") / "current"
+    current.unlink()
+    current.symlink_to("releases/gen-2-dur")
+    restarted.save_state(
+        AgentInstanceState(
+            instance_id="inst-dur",
+            active_revision="gen-1-dur",
+            previous_revision=None,
+            last_attempted_epoch=1,
+            in_progress_epoch=2,
+        )
+    )
+    seen_ids: list[tuple[str, ...]] = []
+
+    async def _capturing_probe(
+        host: str,
+        _port: int,
+        _sni: str,
+        expected_fp: str,
+        ids: tuple[str, ...],
+    ) -> TlsProbeResult:
+        seen_ids.append(ids)
+        now = datetime.now(UTC)
+        return TlsProbeResult(
+            leaf_fingerprint_sha256=expected_fp,
+            not_before=now - timedelta(minutes=5),
+            not_after=now + timedelta(days=30),
+            sans=ids,
+            attempts=1,
+            connected_host=host,
+        )
+
+    rec = await restarted.recover_in_progress("inst-dur", adapter, _capturing_probe)
+    assert rec is not None and rec.outcome == "verified"
+    assert seen_ids == [("a.example.com", "b.example.com")]

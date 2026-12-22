@@ -96,3 +96,54 @@ async def test_nginx_adapter_reports_nonzero_missing_binary_and_timeout(
     assert timed_out.ok is False
     assert timed_out.exit_code is None
     assert "timed out" in timed_out.stderr
+
+
+async def test_nginx_adapter_bounds_timeout_and_cleans_up_on_cancel(tmp_path: Path) -> None:
+    import asyncio
+    import signal
+
+    pid_file = tmp_path / "child.pid"
+    grandchild_script = _write_script(
+        tmp_path / "grandchild.py",
+        (
+            "import os, subprocess, sys, time\n"
+            f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)\n"
+            f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+            "time.sleep(30)\n"
+        ),
+    )
+    try:
+        res = await asyncio.wait_for(
+            NginxAdapter(
+                reload_cmd=(str(grandchild_script),),
+                timeout_seconds=0.3,
+            ).reload(),
+            timeout=3.5,
+        )
+        assert res.ok is False
+        assert "timed out" in res.stderr
+    finally:
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text().strip()), signal.SIGKILL)
+            except (ProcessLookupError, ValueError):
+                pass
+
+    cancel_pid = tmp_path / "cancel.pid"
+    cancel_script = _write_script(
+        tmp_path / "cancel.py",
+        f"import os, time; open({str(cancel_pid)!r}, 'w').write(str(os.getpid())); time.sleep(30)",
+    )
+    task = asyncio.create_task(NginxAdapter(reload_cmd=(str(cancel_script),)).reload())
+    for _ in range(40):
+        if cancel_pid.exists():
+            break
+        await asyncio.sleep(0.02)
+    assert cancel_pid.exists()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.1)
+    pid = int(cancel_pid.read_text().strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
