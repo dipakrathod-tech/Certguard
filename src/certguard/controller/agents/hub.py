@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import secrets
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -13,9 +14,9 @@ from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy import select
 
 from certguard.controller.agents.sync import (
-    compute_desired_state,
     handle_csr_submitted,
     handle_deployment_reported,
+    read_active_desired_state,
 )
 from certguard.controller.db.models import Agent, AgentJoinToken, AuditLog, utc_now
 from certguard.controller.db.store import Store
@@ -25,6 +26,8 @@ from certguard.protocol.messages import (
     DeploymentReported,
     parse_agent_message,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def hash_join_token(raw_token: str) -> str:
@@ -126,23 +129,6 @@ class AgentHub:
                 timeout=2.0,
             )
 
-    async def _register(
-        self,
-        agent_id: str,
-        cert_fingerprint: str,
-        websocket: WebSocket,
-    ) -> AgentSession:
-        session = AgentSession(
-            agent_id=agent_id,
-            cert_fingerprint=cert_fingerprint,
-            websocket=websocket,
-        )
-        previous = self._sessions.get(agent_id)
-        self._sessions[agent_id] = session
-        if previous is not None and previous.websocket is not websocket:
-            await self._close_socket(previous.websocket, code=1012, reason="superseded")
-        return session
-
     def _unregister(self, session: AgentSession) -> None:
         if self._sessions.get(session.agent_id) is session:
             self._sessions.pop(session.agent_id, None)
@@ -169,10 +155,22 @@ class AgentHub:
         )
 
     async def _send_desired_state(self, session: AgentSession) -> bool:
-        snapshot = await compute_desired_state(self._store, session.agent_id)
-        payload = snapshot.model_dump_json()
         try:
             async with session._send_lock:
+                snapshot = await read_active_desired_state(
+                    self._store,
+                    session.agent_id,
+                    session.cert_fingerprint,
+                )
+                if snapshot is None:
+                    self._unregister(session)
+                    await self._close_socket(
+                        session.websocket,
+                        code=1008,
+                        reason="agent revoked or rotated",
+                    )
+                    return False
+                payload = snapshot.model_dump_json()
                 await asyncio.wait_for(
                     session.websocket.send_text(payload),
                     timeout=self._send_timeout_seconds,
@@ -201,9 +199,13 @@ class AgentHub:
             return
         async with self._store.write() as db_session:
             agent = await db_session.get(Agent, session.agent_id)
-            if agent is not None:
+            if (
+                agent is not None
+                and agent.revoked_at is None
+                and agent.mtls_fingerprint == session.cert_fingerprint
+            ):
                 agent.last_heartbeat_at = now
-        session._last_heartbeat_persisted = now
+                session._last_heartbeat_persisted = now
 
     async def sweep_revoked(self) -> int:
         """Close active sockets for agents that are revoked, missing, or rotated."""
@@ -242,7 +244,10 @@ class AgentHub:
 
     async def run_revocation_sweep(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
-            await self.sweep_revoked()
+            try:
+                await self.sweep_revoked()
+            except Exception:
+                logger.exception("revocation sweep failed")
             try:
                 await asyncio.wait_for(
                     stop_event.wait(),
@@ -257,14 +262,58 @@ class AgentHub:
         cert_fingerprint: str,
         websocket: WebSocket,
     ) -> None:
-        session = await self._register(agent_id, cert_fingerprint, websocket)
+        # Serialize validation + session registration against revoke_agent/reenroll_agent
+        # via SQLite's write lock so a revoked or rotated cert can never register after commit
+        # and a valid session is visible to disconnect_agent() immediately after commit.
+        session = AgentSession(
+            agent_id=agent_id,
+            cert_fingerprint=cert_fingerprint,
+            websocket=websocket,
+        )
+        previous: AgentSession | None = None
+        accepted = False
+        now = self._now()
         try:
-            await self._persist_heartbeat(session, force=True)
+            async with self._store.write() as db_session:
+                agent = await db_session.get(Agent, agent_id)
+                if (
+                    agent is not None
+                    and agent.revoked_at is None
+                    and agent.mtls_fingerprint == cert_fingerprint
+                ):
+                    if agent.previous_mtls_fingerprint is not None:
+                        agent.previous_mtls_fingerprint = None
+                    if agent.previous_mtls_expires_at is not None:
+                        agent.previous_mtls_expires_at = None
+                    agent.last_heartbeat_at = now
+                    previous = self._sessions.get(agent_id)
+                    self._sessions[agent_id] = session
+                    accepted = True
+        except BaseException:
+            if self._sessions.get(agent_id) is session:
+                if previous is not None:
+                    self._sessions[agent_id] = previous
+                else:
+                    self._sessions.pop(agent_id, None)
+            raise
+
+        if not accepted:
+            await self._close_socket(websocket, code=1008, reason="agent revoked or rotated")
+            return
+
+        session._last_heartbeat_persisted = now
+        try:
+            if previous is not None and previous.websocket is not websocket:
+                await self._close_socket(previous.websocket, code=1012, reason="superseded")
             if not await self._send_desired_state(session):
                 return
 
             while True:
-                raw_text = await websocket.receive_text()
+                try:
+                    raw_text = await websocket.receive_text()
+                except KeyError:
+                    await self._close_socket(websocket, code=1003, reason="invalid message")
+                    return
                 if len(raw_text.encode("utf-8")) > self._max_message_bytes:
                     await self._close_socket(websocket, code=1009, reason="message too large")
                     return

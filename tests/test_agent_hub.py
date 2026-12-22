@@ -212,3 +212,165 @@ async def test_hub_closes_invalid_payload_and_sweeps_revoked(tmp_path: Path) -> 
         assert await hub.sweep_revoked() == 1
         await task
         assert ws_sweep.closed == (1008, "agent revoked or rotated")
+
+
+async def test_hub_rejects_revoked_or_superseded_agent_on_connect_and_cancels_cleanly(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    async with await _init_store(tmp_path) as store:
+        async with store.write() as session:
+            session.add(
+                Agent(
+                    id="ag-race",
+                    hostname="edge-race",
+                    mtls_fingerprint="c" * 64,
+                    cert_not_after=now + timedelta(days=30),
+                    supported_adapters=["nginx"],
+                    created_at=now,
+                )
+            )
+            session.add(
+                CertificatePolicy(
+                    id="pol-race",
+                    identifiers=["race.example.com"],
+                    ca_environment="staging",
+                    challenge_method="dns-01",
+                    delegated_cname_target="_acme.example.net",
+                    key_algorithm="ecdsa-p256",
+                    rekey=True,
+                    caa_check_enabled=True,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            session.add(
+                ServerCertificateInstance(
+                    id="inst-race",
+                    policy_id="pol-race",
+                    agent_id="ag-race",
+                    desired_generation=1,
+                    listen_address="0.0.0.0",
+                    listen_port=443,
+                    sni_hostname="race.example.com",
+                    adapter="nginx",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+
+        hub = AgentHub(store, clock=lambda: now)
+        csr_pem, spki = _make_csr(("race.example.com",))
+        csr_msg = CsrSubmitted(
+            instance_id="inst-race",
+            generation=1,
+            csr_pem=csr_pem,
+            public_key_spki_sha256=spki,
+        )
+
+        # Finding #1: revoked agent connecting through handle_connection must be rejected.
+        assert await revoke_agent(store, hub, "ag-race", now=now) is True
+        revoked_ws: Any = _FakeWebSocket([csr_msg.model_dump_json()])
+        revoked_ws.push_disconnect()
+        await asyncio.wait_for(
+            hub.handle_connection("ag-race", "c" * 64, revoked_ws),
+            timeout=2.0,
+        )
+        assert revoked_ws.closed == (1008, "agent revoked or rotated")
+        assert revoked_ws.sent == []
+        async with store.read() as session:
+            agent = await session.get(Agent, "ag-race")
+            assert agent is not None
+            assert agent.last_heartbeat_at is None
+            reqs = (await session.execute(select(CertificateRequest))).scalars().all()
+            assert reqs == []
+
+        # Finding #2: superseded fingerprint must never evict active renewed session.
+        async with store.write() as session:
+            agent = await session.get(Agent, "ag-race")
+            assert agent is not None
+            agent.revoked_at = None
+            agent.mtls_fingerprint = "d" * 64
+        ws_new: Any = _FakeWebSocket()
+        task_new = asyncio.create_task(hub.handle_connection("ag-race", "d" * 64, ws_new))
+        await asyncio.sleep(0.05)
+        ws_old: Any = _FakeWebSocket()
+        ws_old.push_disconnect()
+        await asyncio.wait_for(
+            hub.handle_connection("ag-race", "c" * 64, ws_old),
+            timeout=2.0,
+        )
+        assert ws_old.closed == (1008, "agent revoked or rotated")
+        assert ws_new.closed is None
+        assert "ag-race" in hub.connected_agent_ids()
+
+        # Finding #6: task cancellation during _close_socket must unregister session.
+        class _CancellingCloseWebSocket(_FakeWebSocket):
+            async def close(self, code: int = 1000, reason: str = "") -> None:
+                self.closed = (code, reason)
+                await asyncio.sleep(10.0)
+
+        ws_hang: Any = _CancellingCloseWebSocket()
+        task_hang = asyncio.create_task(hub.handle_connection("ag-race", "d" * 64, ws_hang))
+        await asyncio.sleep(0.05)
+        await task_new
+        ws_cancel: Any = _FakeWebSocket()
+        ws_cancel.push_disconnect()
+        task_cancel = asyncio.create_task(hub.handle_connection("ag-race", "d" * 64, ws_cancel))
+        await asyncio.sleep(0.02)
+        task_cancel.cancel()
+        try:
+            await task_cancel
+        except asyncio.CancelledError:
+            pass
+        ws_hang.push_disconnect()
+        await task_hang
+        assert hub.connected_agent_ids() == frozenset()
+
+
+async def test_run_revocation_sweep_survives_transient_error(tmp_path: Path) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    async with await _init_store(tmp_path) as store:
+        hub = AgentHub(store, revocation_sweep_seconds=0.01, clock=lambda: now)
+        calls = 0
+        stop = asyncio.Event()
+
+        async def _flaky_sweep() -> int:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("transient sqlite OperationalError")
+            stop.set()
+            return 0
+
+        hub.sweep_revoked = _flaky_sweep  # type: ignore[method-assign]
+        await asyncio.wait_for(hub.run_revocation_sweep(stop), timeout=1.0)
+        assert calls >= 2
+
+
+async def test_hub_closes_binary_ws_frame_with_1003(tmp_path: Path) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    async with await _init_store(tmp_path) as store:
+        async with store.write() as session:
+            session.add(
+                Agent(
+                    id="ag-bin",
+                    hostname="edge-bin",
+                    mtls_fingerprint="e" * 64,
+                    cert_not_after=now + timedelta(days=30),
+                    supported_adapters=["nginx"],
+                    created_at=now,
+                )
+            )
+        hub = AgentHub(store, clock=lambda: now)
+
+        class _BinaryWs(_FakeWebSocket):
+            async def receive_text(self) -> str:
+                raise KeyError("text")
+
+            async def receive(self) -> dict[str, Any]:
+                return {"type": "websocket.receive", "bytes": b"\x00\x01"}
+
+        ws: Any = _BinaryWs()
+        await asyncio.wait_for(hub.handle_connection("ag-bin", "e" * 64, ws), timeout=2.0)
+        assert ws.closed == (1003, "invalid message")

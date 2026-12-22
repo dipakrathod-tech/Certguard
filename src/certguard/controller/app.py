@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import ssl
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from typing import Any
 
 import uvicorn
@@ -25,6 +26,8 @@ from certguard.controller.db.store import Store
 from certguard.controller.dns.solver import ChallengeSolver
 from certguard.controller.loops.ari import AriLoop
 from certguard.controller.loops.issuance import IssuanceLoop
+
+logger = logging.getLogger(__name__)
 
 
 def _inject_tls_peer_cert(
@@ -120,6 +123,13 @@ def create_app(
         )
     )
 
+    notify_tasks: set[asyncio.Task[None]] = set()
+
+    async def _schedule_notify(agent_id: str) -> None:
+        task = asyncio.create_task(_notify_and_ignore(active_hub, agent_id))
+        notify_tasks.add(task)
+        task.add_done_callback(notify_tasks.discard)
+
     if acme is not None and solver is not None:
         issuance_loop = IssuanceLoop(
             active_store,
@@ -128,7 +138,7 @@ def create_app(
             ca_domain=config.ca_domain,
             caa_resolver=caa_resolver,
             poll_interval_seconds=issuance_poll_interval_seconds,
-            on_state_change=lambda agent_id: _notify_and_ignore(active_hub, agent_id),
+            on_state_change=_schedule_notify,
         )
 
     if ari_client is not None and config.acme_directory_url is not None:
@@ -137,7 +147,7 @@ def create_app(
             ari_client,
             config.acme_directory_url,
             poll_interval_seconds=ari_poll_interval_seconds,
-            on_state_change=lambda agent_id: _notify_and_ignore(active_hub, agent_id),
+            on_state_change=_schedule_notify,
         )
 
     @asynccontextmanager
@@ -157,9 +167,22 @@ def create_app(
             await active_hub.close_all()
             for task in tasks:
                 task.cancel()
-            for task in tasks:
-                with suppress(asyncio.CancelledError):
+            for task in list(notify_tasks):
+                task.cancel()
+            for task in list(notify_tasks):
+                try:
                     await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.exception("notify task failed during shutdown")
+            for task in tasks:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.exception("background controller task failed during shutdown")
             if owns_store:
                 await active_store.dispose()
 
@@ -175,7 +198,10 @@ def create_app(
 
 
 async def _notify_and_ignore(hub: AgentHub, agent_id: str) -> None:
-    await hub.notify_agent(agent_id)
+    try:
+        await hub.notify_agent(agent_id)
+    except Exception:
+        logger.exception("failed to push DesiredAgentState to agent %s", agent_id)
 
 
 class _PrebuiltSslUvicornConfig(uvicorn.Config):
