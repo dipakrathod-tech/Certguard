@@ -1169,6 +1169,7 @@ class IssuanceLoop:
         not_after = leaf_cert.not_valid_after_utc
 
         created_issued_cert = False
+        bumped_epoch = False
         account_url = self._acme.account_url
         async with self._store.write() as session:
             existing_issued = (
@@ -1179,6 +1180,18 @@ class IssuanceLoop:
                 )
             ).scalar_one_or_none()
             if existing_issued is None:
+                prev_max_gen = (
+                    await session.execute(
+                        select(CertificateRequest.generation)
+                        .join(Order, Order.request_id == CertificateRequest.id)
+                        .join(IssuedCert, IssuedCert.order_id == Order.id)
+                        .where(IssuedCert.instance_id == target.instance_id)
+                        .order_by(CertificateRequest.generation.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                req = await session.get(CertificateRequest, target.request_id)
+                req_gen = req.generation if req is not None else 0
                 session.add(
                     IssuedCert(
                         id=uuid4().hex,
@@ -1197,10 +1210,15 @@ class IssuanceLoop:
                     ServerCertificateInstance, target.instance_id
                 )
                 deployment_epoch: int | None = None
-                if instance is not None:
+                is_stale_generation = (
+                    (prev_max_gen is not None and req_gen < prev_max_gen)
+                    or (instance is not None and req_gen < instance.observed_generation)
+                )
+                if instance is not None and not is_stale_generation:
                     instance.last_error = None
                     instance.deployment_epoch += 1
                     deployment_epoch = instance.deployment_epoch
+                    bumped_epoch = True
                 session.add(
                     _make_audit_log(
                         entity_type="server_certificate_instance",
@@ -1227,7 +1245,7 @@ class IssuanceLoop:
         )
 
         if created_issued_cert:
-            if self._on_state_change is not None:
+            if bumped_epoch and self._on_state_change is not None:
                 await self._on_state_change(target.agent_id)
             counts.certs_issued += 1
 
