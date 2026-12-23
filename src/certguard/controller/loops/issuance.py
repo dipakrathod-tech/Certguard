@@ -117,10 +117,11 @@ class _ReconcileTarget:
     caa_check_enabled: bool
     request_id: str
     csr_pem: str
-    order_id: str | None
-    order_url: str | None
-    order_status: str | None
-    order_certificate_chain_pem: str | None
+    rate_limit_override_granted_at: datetime | None = None
+    order_id: str | None = None
+    order_url: str | None = None
+    order_status: str | None = None
+    order_certificate_chain_pem: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -387,6 +388,10 @@ class IssuanceLoop:
     def wake(self) -> None:
         self._wake_event.set()
 
+    def set_solver(self, solver: ChallengeSolver) -> None:
+        """Replace the active ChallengeSolver for subsequent DNS-01 calls."""
+        self._solver = solver
+
     def _now(self) -> datetime:
         return _ensure_utc(self._clock(), label="clock()")
 
@@ -427,7 +432,10 @@ class IssuanceLoop:
                 await self._reconcile_target(
                     target,
                     now=now,
-                    operator_override=(target.request_id in overrides),
+                    operator_override=(
+                        target.request_id in overrides
+                        or target.rate_limit_override_granted_at is not None
+                    ),
                     counts=counts,
                     failed_cleanups=failed_cleanups,
                 )
@@ -517,6 +525,7 @@ class IssuanceLoop:
                         caa_check_enabled=policy.caa_check_enabled,
                         request_id=request.id,
                         csr_pem=request.csr_pem,
+                        rate_limit_override_granted_at=request.rate_limit_override_granted_at,
                         order_id=order.id if order is not None else None,
                         order_url=order.order_url if order is not None else None,
                         order_status=order.status if order is not None else None,
