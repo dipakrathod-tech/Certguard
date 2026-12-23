@@ -1,4 +1,4 @@
-import { useEffect } from "react"
+import { useCallback, useEffect, useState } from "react"
 import {
   FileKey2,
   Globe,
@@ -8,8 +8,18 @@ import {
   ShieldCheck,
 } from "lucide-react"
 
+import { CertificateDetailDrawer } from "@/components/CertificateDetailDrawer"
+import { CertificatesView } from "@/components/CertificatesView"
+import { NewCertificateDialog } from "@/components/NewCertificateDialog"
+import { OverviewView } from "@/components/OverviewView"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { ApiError, api } from "@/lib/api"
 import { type ViewId, useRoute } from "@/lib/router"
+import type {
+  CertificateDetailDto,
+  CertificateListResponse,
+  OverviewResponse,
+} from "@/lib/schema"
 import { cn } from "@/lib/utils"
 
 const VIEW_TITLES: Record<ViewId, string> = {
@@ -34,11 +44,25 @@ const NAV_ITEMS: {
 ]
 
 export function App() {
-  const { view, navigate } = useRoute()
+  const { view, selectedInstanceId, navigate } = useRoute()
+  const [overview, setOverview] = useState<OverviewResponse | null>(null)
+  const [certs, setCerts] = useState<CertificateListResponse | null>(null)
+  const [detail, setDetail] = useState<CertificateDetailDto | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [newDialogOpen, setNewDialogOpen] = useState(false)
 
   useEffect(() => {
     document.documentElement.dataset.theme = "neobrutalism"
   }, [])
+
+  useEffect(() => {
+    if (!notice) return
+    const timer = window.setTimeout(() => setNotice(null), 3200)
+    return () => window.clearTimeout(timer)
+  }, [notice])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -61,9 +85,86 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown)
   }, [navigate])
 
+  const loadActiveView = useCallback(async () => {
+    try {
+      setLoadError(null)
+      if (view === "overview") {
+        setOverview(await api.getOverview())
+      } else if (view === "certificates") {
+        setCerts(await api.listCertificates())
+      }
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "Failed to load data")
+    }
+  }, [view])
+
+  useEffect(() => {
+    void loadActiveView()
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void loadActiveView()
+      }
+    }, 5000)
+    return () => window.clearInterval(timer)
+  }, [loadActiveView])
+
+  const loadDetail = useCallback(async (id: string) => {
+    try {
+      setActionError(null)
+      setDetail(await api.getCertificateDetail(id))
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to load detail")
+    }
+  }, [])
+
+  useEffect(() => {
+    if (view !== "certificates" || !selectedInstanceId) {
+      setDetail(null)
+      setActionError(null)
+      return
+    }
+    void loadDetail(selectedInstanceId)
+  }, [view, selectedInstanceId, loadDetail])
+
+  const handleRetryDeploy = async (instanceId: string) => {
+    setBusyAction("retry")
+    setActionError(null)
+    try {
+      const res = await api.retryDeploy(instanceId)
+      setNotice(
+        `Retry queued at deployment_epoch ${res.deployment_epoch} (no ACME order created).`,
+      )
+      await Promise.all([loadDetail(instanceId), loadActiveView()])
+    } catch (err) {
+      setActionError(err instanceof ApiError ? err.detail : "Retry failed")
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleToggleOverride = async (instanceId: string, enabled: boolean) => {
+    setBusyAction("override")
+    setActionError(null)
+    try {
+      await api.setRateLimitOverride(instanceId, enabled)
+      setNotice(
+        enabled
+          ? "RateLimitBucket override enabled for the next order."
+          : "RateLimitBucket override revoked.",
+      )
+      await Promise.all([loadDetail(instanceId), loadActiveView()])
+    } catch (err) {
+      setActionError(err instanceof ApiError ? err.detail : "Override failed")
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const drawerOpen = view === "certificates" && selectedInstanceId !== null
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--background)] text-[var(--foreground)]">
-      <aside className="flex w-[204px] shrink-0 flex-col border-r-[length:var(--border-width-panel)] border-[var(--border)] bg-[var(--surface-rail)]">
+      <aside className="flex w-[192px] shrink-0 flex-col border-r-[length:var(--border-width-panel)] border-[var(--border)] bg-[var(--surface-rail)]">
         <div className="flex h-[52px] items-center gap-2 border-b border-[var(--border-inner)] px-3.5">
           <span className="inline-flex size-6 items-center justify-center rounded-[var(--radius-control)] border-[length:var(--border-width-control)] border-[var(--control-border)] bg-[var(--primary)] text-[var(--primary-foreground)]">
             <ShieldCheck className="size-3.5" aria-hidden="true" />
@@ -124,25 +225,92 @@ export function App() {
 
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-[52px] shrink-0 items-center justify-between gap-4 border-b-[length:var(--border-width-panel)] border-[var(--border)] bg-[var(--surface)] px-5">
-          <h1 className="text-[14px] font-semibold tracking-[-0.015em]">
-            {VIEW_TITLES[view]}
-          </h1>
-          <span className="font-mono text-[10.5px] text-[var(--subtle-foreground)] whitespace-nowrap">
+          <div className="flex min-w-0 items-center gap-3">
+            <h1 className="text-[14px] font-semibold tracking-[-0.015em]">
+              {VIEW_TITLES[view]}
+            </h1>
+            {notice && (
+              <span className="truncate rounded-[var(--radius-control)] border border-[#111111] bg-[#9be7ff] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#111111]">
+                {notice}
+              </span>
+            )}
+          </div>
+          <span className="whitespace-nowrap font-mono text-[10.5px] text-[var(--subtle-foreground)]">
             protocol v1 · dns-01
           </span>
         </header>
 
-        <main className="flex-1 overflow-auto p-4">
-          <Card>
-            <CardHeader>
-              <CardTitle>{VIEW_TITLES[view]}</CardTitle>
-            </CardHeader>
-            <CardContent className="text-xs text-[var(--muted-foreground)]">
-              Loading view.
-            </CardContent>
-          </Card>
+        <main
+          className={cn(
+            "flex-1 overflow-auto p-4 transition-[padding] duration-150",
+            drawerOpen && "p-4 pr-[556px]",
+          )}
+        >
+          {loadError && (
+            <div className="mb-3 rounded-[var(--radius-control)] border border-[var(--status-error-border)] bg-[var(--status-error-bg)] px-3 py-2 font-mono text-[11px] text-[var(--status-error-fg)]">
+              {loadError}
+            </div>
+          )}
+
+          {view === "overview" ? (
+            overview ? (
+              <OverviewView
+                data={overview}
+                onOpenInstance={(id) => navigate("certificates", { instanceId: id })}
+                onGoCertificates={() => navigate("certificates")}
+                onGoAgents={() => navigate("agents")}
+              />
+            ) : (
+              <div className="text-xs text-[var(--muted-foreground)]">
+                Loading overview.
+              </div>
+            )
+          ) : view === "certificates" ? (
+            certs ? (
+              <CertificatesView
+                data={certs}
+                selectedId={selectedInstanceId}
+                onSelect={(id) => navigate("certificates", { instanceId: id })}
+                onOpenNew={() => setNewDialogOpen(true)}
+              />
+            ) : (
+              <div className="text-xs text-[var(--muted-foreground)]">
+                Loading certificates.
+              </div>
+            )
+          ) : (
+            <Card>
+              <CardHeader>
+                <CardTitle>{VIEW_TITLES[view]}</CardTitle>
+              </CardHeader>
+              <CardContent className="text-xs text-[var(--muted-foreground)]">
+                View pending next PR.
+              </CardContent>
+            </Card>
+          )}
         </main>
       </div>
+
+      <CertificateDetailDrawer
+        instance={detail}
+        open={drawerOpen}
+        serverTime={certs?.server_time ?? new Date().toISOString()}
+        busyAction={busyAction}
+        actionError={actionError}
+        onClose={() => navigate("certificates")}
+        onRetryDeploy={handleRetryDeploy}
+        onToggleOverride={handleToggleOverride}
+      />
+
+      <NewCertificateDialog
+        open={newDialogOpen}
+        onOpenChange={setNewDialogOpen}
+        onCreated={(created) => {
+          setNotice(`Created certificate instance ${created.primary_domain}.`)
+          void loadActiveView()
+          navigate("certificates", { instanceId: created.id })
+        }}
+      />
     </div>
   )
 }
