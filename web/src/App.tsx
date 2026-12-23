@@ -8,6 +8,8 @@ import {
   ShieldCheck,
 } from "lucide-react"
 
+import { AddServerModal } from "@/components/AddServerModal"
+import { AgentsView } from "@/components/AgentsView"
 import { CertificateDetailDrawer } from "@/components/CertificateDetailDrawer"
 import { CertificatesView } from "@/components/CertificatesView"
 import { NewCertificateDialog } from "@/components/NewCertificateDialog"
@@ -16,6 +18,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { ApiError, api } from "@/lib/api"
 import { type ViewId, useRoute } from "@/lib/router"
 import type {
+  AgentListResponse,
   CertificateDetailDto,
   CertificateListResponse,
   OverviewResponse,
@@ -47,12 +50,15 @@ export function App() {
   const { view, selectedInstanceId, navigate } = useRoute()
   const [overview, setOverview] = useState<OverviewResponse | null>(null)
   const [certs, setCerts] = useState<CertificateListResponse | null>(null)
+  const [agentsData, setAgentsData] = useState<AgentListResponse | null>(null)
   const [detail, setDetail] = useState<CertificateDetailDto | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [busyAgentId, setBusyAgentId] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [newDialogOpen, setNewDialogOpen] = useState(false)
+  const [addServerOpen, setAddServerOpen] = useState(false)
 
   useEffect(() => {
     document.documentElement.dataset.theme = "neobrutalism"
@@ -92,6 +98,8 @@ export function App() {
         setOverview(await api.getOverview())
       } else if (view === "certificates") {
         setCerts(await api.listCertificates())
+      } else if (view === "agents") {
+        setAgentsData(await api.listAgents())
       }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : "Failed to load data")
@@ -157,6 +165,20 @@ export function App() {
       setActionError(err instanceof ApiError ? err.detail : "Override failed")
     } finally {
       setBusyAction(null)
+    }
+  }
+
+  const handleRevokeAgent = async (agentId: string) => {
+    setBusyAgentId(agentId)
+    setLoadError(null)
+    try {
+      await api.revokeAgent(agentId)
+      setNotice(`Revoked agent ${agentId.slice(0, 12)} and closed active session.`)
+      await loadActiveView()
+    } catch (err) {
+      setLoadError(err instanceof ApiError ? err.detail : "Revoke failed")
+    } finally {
+      setBusyAgentId(null)
     }
   }
 
@@ -278,6 +300,19 @@ export function App() {
                 Loading certificates.
               </div>
             )
+          ) : view === "agents" ? (
+            agentsData ? (
+              <AgentsView
+                data={agentsData}
+                busyAgentId={busyAgentId}
+                onOpenAddServer={() => setAddServerOpen(true)}
+                onRevokeAgent={handleRevokeAgent}
+              />
+            ) : (
+              <div className="text-xs text-[var(--muted-foreground)]">
+                Loading agents.
+              </div>
+            )
           ) : (
             <Card>
               <CardHeader>
@@ -309,6 +344,15 @@ export function App() {
           setNotice(`Created certificate instance ${created.primary_domain}.`)
           void loadActiveView()
           navigate("certificates", { instanceId: created.id })
+        }}
+      />
+
+      <AddServerModal
+        open={addServerOpen}
+        onOpenChange={setAddServerOpen}
+        onEnrolled={() => {
+          setNotice("Agent enrolled and connected over mTLS.")
+          void loadActiveView()
         }}
       />
     </div>
