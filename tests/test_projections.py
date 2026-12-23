@@ -22,16 +22,28 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 def _emitted_event_types_in_src() -> set[str]:
     found: set[str] = set()
+    audit_call_names = {"AuditLog", "_make_audit_log", "_audit", "_persist_order_status"}
     for path in (REPO_ROOT / "src" / "certguard" / "controller").rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.keyword)
-                and node.arg in {"event_type", "audit_event"}
-                and isinstance(node.value, ast.Constant)
-                and isinstance(node.value.value, str)
-            ):
-                found.add(node.value.value)
+            if not isinstance(node, ast.Call):
+                continue
+            func_name = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else None
+            )
+            if func_name not in audit_call_names:
+                continue
+            for kw in node.keywords:
+                if (
+                    kw.arg in {"event_type", "audit_event"}
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    found.add(kw.value.value)
     return found
 
 

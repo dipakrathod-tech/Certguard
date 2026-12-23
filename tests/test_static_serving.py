@@ -1,0 +1,68 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import httpx
+
+from certguard.controller.app import create_app
+from certguard.controller.config import ControllerConfig
+from certguard.controller.crypto import AgentCA, SecretBox
+from certguard.controller.db.models import Base
+from certguard.controller.db.store import Store
+
+
+async def test_spa_static_serving_api_404_and_traversal_guard(tmp_path: Path) -> None:
+    dist_dir = tmp_path / "dist"
+    assets_dir = dist_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    (dist_dir / "index.html").write_text("<html><body>certguard-spa</body></html>", encoding="utf-8")
+    (assets_dir / "app.js").write_text("console.log('ok')", encoding="utf-8")
+    secret_file = tmp_path / "secret.txt"
+    secret_file.write_text("TOP-SECRET", encoding="utf-8")
+
+    db_path = tmp_path / "static.db"
+    store = Store(f"sqlite+aiosqlite:///{db_path}")
+    async with store._engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    cfg = ControllerConfig(
+        database_url=f"sqlite+aiosqlite:///{db_path}",
+        data_dir=tmp_path,
+        web_dist_dir=dist_dir,
+    )
+    app = create_app(
+        cfg,
+        store=store,
+        agent_ca=AgentCA.generate(),
+        secret_box=SecretBox({"k1": os.urandom(32)}, "k1"),
+    )
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="https://test") as client:
+            assert (await client.get("/api/health")).json() == {"status": "ok"}
+
+            missing_api = await client.get("/api/does-not-exist")
+            assert missing_api.status_code == 404
+            assert missing_api.json() == {"detail": "not found"}
+
+            spa_root = await client.get("/")
+            assert spa_root.status_code == 200
+            assert "certguard-spa" in spa_root.text
+            assert spa_root.headers["cache-control"] == "no-cache"
+
+            spa_route = await client.get("/certificates")
+            assert spa_route.status_code == 200
+            assert "certguard-spa" in spa_route.text
+
+            asset = await client.get("/assets/app.js")
+            assert asset.status_code == 200
+            assert "immutable" in asset.headers["cache-control"]
+
+            traversal = await client.get("/%2e%2e/secret.txt")
+            assert "TOP-SECRET" not in traversal.text
+            assert traversal.status_code in {404, 200}
+            if traversal.status_code == 200:
+                assert "certguard-spa" in traversal.text
+    finally:
+        await store.dispose()

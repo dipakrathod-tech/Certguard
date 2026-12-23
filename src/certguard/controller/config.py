@@ -31,6 +31,8 @@ class ControllerConfig:
     tls_key_path: Path | None = None
     agent_ca_cert_path: Path | None = None
     agent_ca_key_envelope_path: Path | None = None
+    web_dist_dir: Path | None = None
+    public_url: str | None = None
     join_token_ttl_seconds: int = 900
     agent_cert_validity_days: int = 30
     revocation_sweep_seconds: float = 5.0
@@ -95,6 +97,8 @@ class ControllerConfig:
             tls_key_path=_opt_path("CERTGUARD_TLS_KEY_PATH"),
             agent_ca_cert_path=_opt_path("CERTGUARD_AGENT_CA_CERT_PATH"),
             agent_ca_key_envelope_path=_opt_path("CERTGUARD_AGENT_CA_KEY_ENVELOPE_PATH"),
+            web_dist_dir=_opt_path("CERTGUARD_WEB_DIST_DIR"),
+            public_url=(source.get("CERTGUARD_PUBLIC_URL") or "").strip().rstrip("/") or None,
             join_token_ttl_seconds=int(source.get("CERTGUARD_JOIN_TOKEN_TTL_SECONDS", "900")),
             agent_cert_validity_days=int(source.get("CERTGUARD_AGENT_CERT_VALIDITY_DAYS", "30")),
             revocation_sweep_seconds=float(

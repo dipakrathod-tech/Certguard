@@ -5,10 +5,13 @@ import logging
 import ssl
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, status
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
 from uvicorn.protocols.http.h11_impl import H11Protocol
 from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIOProtocol
 
@@ -16,6 +19,8 @@ from certguard.controller.acme.ari import AriClient
 from certguard.controller.acme.provider import ACMEProvider
 from certguard.controller.agents.hub import AgentHub
 from certguard.controller.api.agents import router as agents_router
+from certguard.controller.api.dashboard import router as dashboard_router
+from certguard.controller.api.providers import router as providers_router
 from certguard.controller.config import (
     ControllerConfig,
     build_controller_ssl_context,
@@ -26,6 +31,7 @@ from certguard.controller.db.store import Store
 from certguard.controller.dns.solver import ChallengeSolver
 from certguard.controller.loops.ari import AriLoop
 from certguard.controller.loops.issuance import IssuanceLoop
+from certguard.controller.notify import WebhookNotifier
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +93,7 @@ def create_app(
     solver: ChallengeSolver | None = None,
     ari_client: AriClient | None = None,
     hub: AgentHub | None = None,
+    notifier: WebhookNotifier | None = None,
     caa_resolver: Any = None,
     issuance_poll_interval_seconds: float = 5.0,
     ari_poll_interval_seconds: float = 60.0,
@@ -94,10 +101,12 @@ def create_app(
     """Create the FastAPI controller app with Store, AgentHub, and background loops."""
     owns_store = store is None
     active_store = store if store is not None else Store(config.database_url)
+    active_secret_box: SecretBox | None = secret_box
     if agent_ca is not None:
         active_ca = agent_ca
     else:
         box = secret_box if secret_box is not None else SecretBox.from_env()
+        active_secret_box = box
         active_ca = load_or_create_agent_ca(config, box)
 
     issuance_loop: IssuanceLoop | None = None
@@ -152,6 +161,8 @@ def create_app(
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if _app.state.solver is None and active_secret_box is not None:
+            await _hydrate_persisted_solver(_app, active_store, active_secret_box, issuance_loop)
         stop_event = asyncio.Event()
         tasks: list[asyncio.Task[None]] = [
             asyncio.create_task(active_hub.run_revocation_sweep(stop_event))
@@ -190,11 +201,87 @@ def create_app(
     app.state.config = config
     app.state.store = active_store
     app.state.agent_ca = active_ca
+    app.state.secret_box = active_secret_box
     app.state.hub = active_hub
+    app.state.acme = acme
+    app.state.solver = solver
+    app.state.caa_resolver = caa_resolver
+    app.state.notifier = notifier if notifier is not None else WebhookNotifier()
     app.state.issuance_loop = issuance_loop
     app.state.ari_loop = ari_loop
     app.include_router(agents_router)
+    app.include_router(dashboard_router)
+    app.include_router(providers_router)
+    _mount_web_dist(app, config.web_dist_dir)
     return app
+
+
+class _ImmutableAssetFiles(StaticFiles):
+    async def get_response(self, path: str, scope: Any) -> Response:
+        response = await super().get_response(path, scope)
+        if response.status_code == 200:
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
+
+def _mount_web_dist(app: FastAPI, web_dist_dir: Path | None) -> None:
+    if web_dist_dir is None:
+        return
+    dist_root = web_dist_dir.resolve()
+    index_path = dist_root / "index.html"
+    if not index_path.is_file():
+        return
+
+    assets_dir = dist_root / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", _ImmutableAssetFiles(directory=assets_dir), name="web-assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def _serve_spa(full_path: str) -> FileResponse:
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="not found")
+        if full_path:
+            candidate = (dist_root / full_path).resolve()
+            if not candidate.is_relative_to(dist_root):
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="not found")
+            if candidate.is_file():
+                return FileResponse(candidate)
+        return FileResponse(index_path, headers={"Cache-Control": "no-cache"})
+
+
+async def _hydrate_persisted_solver(
+    app: FastAPI,
+    store: Store,
+    secret_box: SecretBox,
+    issuance_loop: IssuanceLoop | None,
+) -> None:
+    from sqlalchemy.exc import OperationalError, ProgrammingError
+
+    from certguard.controller.api.providers import CLOUDFLARE_TOKEN_CONTEXT
+    from certguard.controller.crypto import SecretBoxError
+    from certguard.controller.db.models import ControllerSettings
+    from certguard.controller.dns.cloudflare import CloudflareDnsSolver
+
+    try:
+        async with store.read() as session:
+            row = await session.get(ControllerSettings, "default")
+    except (OperationalError, ProgrammingError):
+        # Tables may not exist yet in unit tests that run create_app without migrations.
+        return
+    if row is None or row.cloudflare_api_token_enc is None:
+        return
+    try:
+        token = secret_box.decrypt(
+            row.cloudflare_api_token_enc,
+            context=CLOUDFLARE_TOKEN_CONTEXT,
+        ).decode("utf-8")
+    except (SecretBoxError, UnicodeDecodeError):
+        logger.exception("failed to decrypt persisted Cloudflare API token on startup")
+        return
+    loaded_solver = CloudflareDnsSolver(token, zone_id=row.cloudflare_zone_id)
+    app.state.solver = loaded_solver
+    if issuance_loop is not None:
+        issuance_loop.set_solver(loaded_solver)
 
 
 async def _notify_and_ignore(hub: AgentHub, agent_id: str) -> None:
