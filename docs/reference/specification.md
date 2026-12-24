@@ -29,7 +29,7 @@ The default deployment runs in one Docker container.
 | Background loops | `IssuanceLoop`, `AriLoop`, and `AgentHub` inside FastAPI lifespan | Leader-elected or PostgreSQL-backed workers |
 | Database | SQLite WAL at `sqlite+aiosqlite:////data/app.db` | PostgreSQL through `DATABASE_URL` (`postgresql+asyncpg://`) |
 | ORM and migrations | SQLAlchemy 2.0 async with Alembic | Same |
-| ACME client library | Gufo ACME behind `ACMEProvider` (or thin `httpx` RFC 8555 client if step API is absent) | Additional CAs (ZeroSSL, Google Public CA, and private ACME CAs) |
+| ACME client library | `Rfc8555Client` (`rfc8555.py`) behind `ACMEProvider` on `httpx` and `cryptography` | Additional CAs (ZeroSSL, Google Public CA, and private ACME CAs) |
 | ARI client | Separate `httpx` helper for RFC 9773 | Same behind `ACMEProvider` |
 | Agent runtime | Python with `asyncio` | Static Go binary using the same JSON Schema contract |
 
@@ -63,7 +63,7 @@ src/certguard/
 			migrations/
 		acme/
 			provider.py
-			gufo_adapter.py
+			rfc8555.py
 			ari.py
 			ratelimit.py
 		dns/
@@ -104,8 +104,8 @@ Each fact has one owning table. `OutboxMessage` does not exist in this design. I
 | `CertificateRequest` | One CSR submission tied to an agent session | `id`, `instance_id`, `generation`, `csr_pem`, `public_key_spki_sha256`, `submitted_by_agent_id`, `created_at` |
 | `Order` | One immutable ACME order at the CA | `id`, `request_id`, `order_url`, `status`, `replaces_cert_id`, `expires_at`, `certificate_chain_pem`, `created_at` |
 | `Challenge` | One domain validation task inside an `Order` | `id`, `order_id`, `identifier`, `challenge_type`, `token`, `dns_record_name`, `dns_record_value`, `status`, `last_error` |
-| `IssuedCert` | Active certificate metadata and ARI state | `id`, `instance_id`, `order_id`, `cert_id`, `leaf_fingerprint_sha256`, `not_after`, `fullchain_pem`, `ari_next_check_at`, `ari_window_start`, `ari_window_end`, `ari_retry_after`, `ari_explanation_url` |
-| `RateLimitBucket` | Per-identifier issuance accounting | `id`, `identifiers_hash`, `ca_environment`, `issued_at`, `order_id`, `ari_exempt`, `operator_override` |
+| `IssuedCert` | Active certificate metadata, provenance, and ARI state | `id`, `instance_id`, `order_id`, `cert_id`, `leaf_fingerprint_sha256`, `not_after`, `fullchain_pem`, `ari_next_check_at`, `ari_window_start`, `ari_window_end`, `ari_retry_after`, `ari_explanation_url`, `ca_environment`, `account_url`, `ari_replace_attempted_at`, `ari_replace_rejected_at` |
+| `RateLimitBucket` | Per-identifier issuance accounting | `id`, `identifiers_hash`, `ca_environment`, `issued_at`, `order_id`, `request_id`, `replaces_cert_id`, `ari_exempt`, `operator_override` |
 | `AuditLog` | Immutable history of state transitions and checks | `id`, `actor`, `entity_type`, `entity_id`, `event_type`, `detail_json`, `created_at` |
 
 ## Controller and agent protocol
@@ -207,7 +207,7 @@ The MVP dashboard contains five views.
 ### Phase 1, MVP (6 to 8 weeks)
 
 1. `feat/phase1-scaffold`. Lower `requires-python` to `>=3.12` in `pyproject.toml`, verify Python 3.12 and 3.13 wheels, build `certguard.protocol`, `certguard.controller.db`, `SecretBox`, `AgentCA`, the multi-stage Dockerfile, and JSON Schema export tests.
-2. `feat/phase1-acme-dns`. Check whether Gufo ACME exposes step-oriented order calls or implement a thin `httpx` RFC 8555 adapter behind `ACMEProvider`. Add `AriClient`, `RateLimitGate`, CAA preflight, the Cloudflare additive TXT solver, `IssuanceLoop`, and `AriLoop`.
+2. `feat/phase1-acme-dns`. Implement `Rfc8555Client` (`rfc8555.py`) behind `ACMEProvider` on `httpx` and `cryptography`. Add `AriClient`, `RateLimitGate`, CAA preflight, the Cloudflare additive TXT solver, `IssuanceLoop`, and `AriLoop`. Full Pebble integration tests are deferred to `feat/phase1-agent`.
 3. `feat/phase1-agent`. Build `certguard.agent` (`enroll` with TLS pinning, `reenroll`, atomic `state.json`, `pending/gen-<generation>/` isolation, symlink swap, `NginxAdapter`, `probe_tls`, and rollback) and `AgentHub` with `sync.py`. Test end to end with Pebble for disconnects, stale epochs, aborted rekeys, failed reloads, and restart recovery.
 4. `feat/phase1-web`. Build the five dashboard views served from `dist/`, write operator documentation, and tag `v0.1.0` after merging to `main`.
 
