@@ -142,7 +142,12 @@ class RateLimitGate:
                 )
             ).scalar_one_or_none()
             if existing is not None:
-                if existing.ari_exempt == is_ari_replace:
+                if (
+                    existing.ari_exempt == is_ari_replace
+                    and existing.identifiers_hash == identifiers_hash
+                    and existing.ca_environment == ca_environment
+                    and existing.issued_at > cutoff
+                ):
                     existing.replaces_cert_id = replaces_cert_id
                     existing.operator_override = (
                         operator_override or existing.operator_override
