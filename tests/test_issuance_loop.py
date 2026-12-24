@@ -2037,3 +2037,83 @@ async def test_restart_while_processing_cleans_persisted_dns_ref_on_valid_order(
             ch = (await session.execute(select(Challenge))).scalar_one()
             assert ch.dns_zone_id is None
             assert ch.dns_record_id is None
+
+
+async def test_issuance_bumps_deployment_epoch_idempotently_and_across_renewals(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    clock = _MutableClock(now)
+    async with await _init_store(tmp_path) as store:
+        await _seed_instance(store, now=now, identifiers=("example.com",))
+        acme = _FakeAcme(store, clock)
+        solver = _FakeSolver(store, propagate=True)
+        loop = IssuanceLoop(store, acme, solver, caa_resolver=_allow_caa, clock=clock)
+
+        tick1 = await loop.run_once()
+        assert tick1.certs_issued == 1
+
+        async with store.read() as session:
+            inst = await session.get(ServerCertificateInstance, "inst-1")
+            assert inst is not None
+            assert inst.deployment_epoch == 1
+            logs = list(
+                (
+                    await session.execute(
+                        select(AuditLog).where(
+                            AuditLog.event_type == "certificate_issued"
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(logs) == 1
+            assert logs[0].detail_json["deployment_epoch"] == 1
+
+        # Re-running the loop must not bump deployment_epoch again for gen 1.
+        tick2 = await loop.run_once()
+        assert tick2.certs_issued == 0
+        async with store.read() as session:
+            inst = await session.get(ServerCertificateInstance, "inst-1")
+            assert inst is not None
+            assert inst.deployment_epoch == 1
+
+        # Simulate manual retry (epoch 1 -> 2), then renewal (gen 1 -> 2).
+        async with store.write() as session:
+            inst = await session.get(ServerCertificateInstance, "inst-1")
+            assert inst is not None
+            inst.deployment_epoch = 2
+            inst.desired_generation = 2
+            session.add(
+                CertificateRequest(
+                    id="req-2",
+                    instance_id="inst-1",
+                    generation=2,
+                    csr_pem=_make_csr_pem(("example.com",)),
+                    public_key_spki_sha256="c" * 64,
+                    submitted_by_agent_id="agent-1",
+                    created_at=now + timedelta(minutes=1),
+                )
+            )
+
+        clock.advance(timedelta(minutes=2))
+        tick3 = await loop.run_once()
+        assert tick3.certs_issued == 1
+
+        async with store.read() as session:
+            inst = await session.get(ServerCertificateInstance, "inst-1")
+            assert inst is not None
+            assert inst.deployment_epoch == 3
+            logs = list(
+                (
+                    await session.execute(
+                        select(AuditLog)
+                        .where(AuditLog.event_type == "certificate_issued")
+                        .order_by(AuditLog.created_at.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert [log.detail_json["deployment_epoch"] for log in logs] == [1, 3]
