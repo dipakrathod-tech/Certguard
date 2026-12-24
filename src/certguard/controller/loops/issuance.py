@@ -419,6 +419,7 @@ class IssuanceLoop:
             if req_id in active_request_ids
         }
         counts = _MutableTickCounts()
+        failed_cleanups: set[tuple[str, str]] = set()
 
         for target in targets:
             counts.processed_requests += 1
@@ -428,6 +429,7 @@ class IssuanceLoop:
                     now=now,
                     operator_override=(target.request_id in overrides),
                     counts=counts,
+                    failed_cleanups=failed_cleanups,
                 )
             except (AcmeError, DnsSolverError, AriCertIdError) as exc:
                 await self._record_instance_error(
@@ -444,6 +446,10 @@ class IssuanceLoop:
                 )
                 counts.failed += 1
 
+        await self._cleanup_terminal_persisted_dns_refs(
+            now=now,
+            failed_cleanups=failed_cleanups,
+        )
         return counts.freeze()
 
     async def _load_targets(self) -> list[_ReconcileTarget]:
@@ -528,6 +534,7 @@ class IssuanceLoop:
         now: datetime,
         operator_override: bool,
         counts: _MutableTickCounts,
+        failed_cleanups: set[tuple[str, str]] | None = None,
     ) -> None:
         order_id = target.order_id
         order_url = target.order_url
@@ -558,6 +565,7 @@ class IssuanceLoop:
                 acme_order=acme_order,
                 now=now,
                 counts=counts,
+                failed_cleanups=failed_cleanups,
             )
             if result is None:
                 return
@@ -614,6 +622,7 @@ class IssuanceLoop:
                 acme_order=acme_order,
                 now=now,
                 counts=counts,
+                failed_cleanups=failed_cleanups,
             )
             return
 
@@ -625,6 +634,7 @@ class IssuanceLoop:
                 acme_order=acme_order,
                 now=now,
                 counts=counts,
+                failed_cleanups=failed_cleanups,
             )
 
     async def _create_order_for_target(
@@ -1041,6 +1051,7 @@ class IssuanceLoop:
         acme_order: AcmeOrder | None,
         now: datetime,
         counts: _MutableTickCounts,
+        failed_cleanups: set[tuple[str, str]] | None = None,
     ) -> AcmeOrder | None:
         if acme_order is None:
             acme_order = await self._acme.poll_order(order_url)
@@ -1066,6 +1077,11 @@ class IssuanceLoop:
 
             ref = await self._solver.present(delegated_name, ch.dns_record_value)
             self._active_dns_refs[(order_id, ch.identifier)] = ref
+            await self._persist_challenge_dns_ref(
+                order_id=order_id,
+                identifier=ch.identifier,
+                ref=ref,
+            )
             propagated = await self._solver.verify_propagation(
                 delegated_name, ch.dns_record_value
             )
@@ -1099,7 +1115,11 @@ class IssuanceLoop:
                 or ch.status in _TERMINAL_CHALLENGE_STATUSES
             ):
                 await self._cleanup_dns_ref(
-                    target.instance_id, order_id, ch.identifier, now=now
+                    target.instance_id,
+                    order_id,
+                    ch.identifier,
+                    now=now,
+                    failed_cleanups=failed_cleanups,
                 )
 
         if acme_order.status == "pending":
@@ -1121,6 +1141,7 @@ class IssuanceLoop:
         acme_order: AcmeOrder | None,
         now: datetime,
         counts: _MutableTickCounts,
+        failed_cleanups: set[tuple[str, str]] | None = None,
     ) -> None:
         if cert_chain_pem is None:
             if acme_order is None or acme_order.certificate_url is None:
@@ -1194,7 +1215,12 @@ class IssuanceLoop:
                 )
                 created_issued_cert = True
 
-        await self._cleanup_order_dns_refs(target.instance_id, order_id, now=now)
+        await self._cleanup_order_dns_refs(
+            target.instance_id,
+            order_id,
+            now=now,
+            failed_cleanups=failed_cleanups,
+        )
 
         if created_issued_cert:
             if self._on_state_change is not None:
@@ -1210,8 +1236,14 @@ class IssuanceLoop:
         acme_order: AcmeOrder | None,
         now: datetime,
         counts: _MutableTickCounts,
+        failed_cleanups: set[tuple[str, str]] | None = None,
     ) -> None:
-        await self._cleanup_order_dns_refs(target.instance_id, order_id, now=now)
+        await self._cleanup_order_dns_refs(
+            target.instance_id,
+            order_id,
+            now=now,
+            failed_cleanups=failed_cleanups,
+        )
         error_msg = (
             acme_order.error
             if acme_order is not None and acme_order.error
@@ -1357,18 +1389,88 @@ class IssuanceLoop:
                 row.status = status
                 row.last_error = last_error
 
+    async def _persist_challenge_dns_ref(
+        self,
+        *,
+        order_id: str,
+        identifier: str,
+        ref: DnsRecordRef,
+    ) -> None:
+        async with self._store.write() as session:
+            row = (
+                await session.execute(
+                    select(Challenge)
+                    .where(
+                        Challenge.order_id == order_id,
+                        Challenge.identifier == identifier,
+                    )
+                    .order_by(Challenge.created_at.desc(), Challenge.id.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if row is not None:
+                row.dns_zone_id = ref.zone_id
+                row.dns_record_id = ref.record_id
+
     async def _cleanup_order_dns_refs(
         self,
         instance_id: str,
         order_id: str,
         *,
         now: datetime,
+        failed_cleanups: set[tuple[str, str]] | None = None,
     ) -> None:
         identifiers = [
             ident for oid, ident in self._active_dns_refs if oid == order_id
         ]
         for ident in identifiers:
-            await self._cleanup_dns_ref(instance_id, order_id, ident, now=now)
+            await self._cleanup_dns_ref(
+                instance_id,
+                order_id,
+                ident,
+                now=now,
+                failed_cleanups=failed_cleanups,
+            )
+
+    async def _cleanup_terminal_persisted_dns_refs(
+        self,
+        *,
+        now: datetime,
+        failed_cleanups: set[tuple[str, str]] | None = None,
+    ) -> None:
+        async with self._store.read() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(
+                            CertificateRequest.instance_id,
+                            Challenge.order_id,
+                            Challenge.identifier,
+                        )
+                        .join(Order, Challenge.order_id == Order.id)
+                        .join(
+                            CertificateRequest,
+                            Order.request_id == CertificateRequest.id,
+                        )
+                        .where(
+                            Challenge.dns_zone_id.is_not(None),
+                            Challenge.dns_record_id.is_not(None),
+                            (
+                                Challenge.status.in_(_TERMINAL_CHALLENGE_STATUSES)
+                                | Order.status.in_(("valid", "invalid"))
+                            ),
+                        )
+                    )
+                ).all()
+            )
+        for instance_id, order_id, identifier in dict.fromkeys(rows):
+            await self._cleanup_dns_ref(
+                instance_id,
+                order_id,
+                identifier,
+                now=now,
+                failed_cleanups=failed_cleanups,
+            )
 
     async def _cleanup_dns_ref(
         self,
@@ -1377,13 +1479,43 @@ class IssuanceLoop:
         identifier: str,
         *,
         now: datetime,
+        failed_cleanups: set[tuple[str, str]] | None = None,
     ) -> None:
-        ref = self._active_dns_refs.pop((order_id, identifier), None)
+        key = (order_id, identifier)
+        if failed_cleanups is not None and key in failed_cleanups:
+            return
+        ref = self._active_dns_refs.get(key)
+        if ref is None:
+            async with self._store.read() as session:
+                row = (
+                    await session.execute(
+                        select(Challenge)
+                        .where(
+                            Challenge.order_id == order_id,
+                            Challenge.identifier == identifier,
+                        )
+                        .order_by(Challenge.created_at.desc(), Challenge.id.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+            if (
+                row is not None
+                and row.dns_zone_id is not None
+                and row.dns_record_id is not None
+            ):
+                ref = DnsRecordRef(
+                    zone_id=row.dns_zone_id,
+                    record_id=row.dns_record_id,
+                    record_name=row.dns_record_name,
+                    record_value=row.dns_record_value,
+                )
         if ref is None:
             return
         try:
             await self._solver.cleanup(ref)
         except DnsSolverError as exc:
+            if failed_cleanups is not None:
+                failed_cleanups.add(key)
             async with self._store.write() as session:
                 session.add(
                     _make_audit_log(
@@ -1399,6 +1531,25 @@ class IssuanceLoop:
                         now=now,
                     )
                 )
+            return
+
+        self._active_dns_refs.pop(key, None)
+        async with self._store.write() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(Challenge).where(
+                            Challenge.order_id == order_id,
+                            Challenge.identifier == identifier,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for row in rows:
+                row.dns_zone_id = None
+                row.dns_record_id = None
 
     async def _record_instance_error(
         self,
