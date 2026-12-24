@@ -1,0 +1,105 @@
+# Certguard architecture and design choices
+
+Certguard is an open-source, self-hosted certificate lifecycle management (CLM) platform for public WebPKI TLS certificates. One Docker container runs the controller. Lightweight agents run on target Linux servers. Private keys stay on each target server, target servers open no inbound ports, and each reload ends with a live TLS handshake check.
+
+This document explains why Certguard uses each architectural pattern. For schemas, protocol messages, file layouts, and open decisions, read [Certguard technical specification](../reference/specification.md).
+
+## Problems Certguard solves
+
+Teams that run TLS on multiple Linux servers hit four recurring failures. DNS API keys sit on every target server, so one compromised server exposes the production DNS zone. Expired certificates cause outages when renewals stop silently. Broken proxy reloads drop traffic or keep an old certificate active. Controllers mark a certificate complete after issuance even when no target server loads it.
+
+Existing tools leave at least one gap in that chain. The table records the initial comparison from the project draft. Verify the competitor rows against each project's current documentation before public release.
+
+| Approach or tool | Location of DNS API keys | Location of server private keys | Delivery method | Live reload check and rollback |
+| :--- | :--- | :--- | :--- | :--- |
+| Certbot and `acme.sh` | Every target server | Each target server | Local issuance | Basic local plugin |
+| Certimate | Central server | Central server | Central push over SSH or cloud API | Partial, depends on target |
+| Cert Warden | Central server | Central server | Pull with an API key | No, requires custom scripts |
+| CertMate | Central server | Central server | Deploy hooks and webhooks | Yes, deployment probes |
+| Certguard | Controller only, limited to a delegated zone | Target server only, through a CSR flow | Outbound agent WebSocket with mTLS | Yes, atomic swap, live TLS check, and rollback |
+
+Certguard focuses on public WebPKI certificates issued by a certificate authority (CA) through ACME. The platform also runs two smaller internal systems. An internal agent CA issues mTLS client certificates to agents. A deployment loop converges target servers toward desired certificate state across unreliable networks.
+
+## Why one container and SQLite come first
+
+Multi-container stacks require Redis, Celery, and a separate frontend container. Those extra services slow down setup for small teams and self-hosters. Certguard builds the React dashboard into static files under `dist/` and serves those files from FastAPI. Background loops run inside the FastAPI lifespan through `asyncio`.
+
+SQLite in write-ahead log (WAL) mode is the default database at `sqlite+aiosqlite:////data/app.db`. One file makes backups direct for single-node installs. SQLAlchemy 2.0 in async mode and Alembic migrations let teams switch to PostgreSQL through `DATABASE_URL` when write load grows.
+
+WAL mode lets readers run alongside one writer. Even in WAL mode, SQLite permits only one writer at a time. That limit is documented in [SQLite Write-Ahead Logging](https://sqlite.org/wal.html). Concurrent writes from API requests, agent heartbeats, audit logs, and the renewal loop can raise `SQLITE_BUSY`. Certguard limits that error by starting writes with `BEGIN IMMEDIATE`, setting `busy_timeout`, and routing SQLite writes through one queue. A plain file copy of `app.db` during active WAL writes can corrupt a backup. Use the SQLite online backup API or `VACUUM INTO` instead.
+
+## Why reconciliation replaces one-shot jobs
+
+An imperative job queue reacts to each event once. If a WebSocket drops or the controller restarts mid-command, the controller loses that event until an operator intervenes. Certguard uses a level-based reconciliation loop instead. A level-based loop inspects current state against desired state on every cycle instead of trusting one-time events. The design follows [Kubernetes Controllers](https://kubernetes.io/docs/concepts/architecture/controller/) and the `observedGeneration` convention in [Kubernetes API Conventions](https://github.com/kubernetes/community/blob/main/contributors/devel/sig-architecture/api-conventions.md).
+
+Each `ServerCertificateInstance` stores `desired_generation` and `observed_generation`. A policy edit or an upcoming renewal increments `desired_generation`. The controller drives the agent until `observed_generation` equals `desired_generation` and the live TLS check passes. Missed messages and offline agents recover without manual retries.
+
+A reconciliation loop still needs durable command delivery over TCP. WebSockets drop silently when links fail, and FastAPI restarts clear in-memory tasks. Certguard uses the [Transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html) pattern. The controller writes each outbound command into `OutboxMessage` inside the same database transaction as the state change. A relay task sends queued messages at least once when the agent reconnects.
+
+Duplicate delivery and delayed callbacks introduce race conditions. An operator might retry a deployment while an earlier attempt still runs. A reconnecting agent might receive an older certificate after a newer one. Certguard adds a monotonically increasing `deployment_epoch` as a fencing token. A fencing token lets the agent reject stale writes, as described in Martin Kleppmann's [How to do distributed locking](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html). The agent saves the highest applied `deployment_epoch` on disk and drops any lower `deploy_cert` command. The controller drops any `job_result` callback carrying an older `deployment_epoch`.
+
+## Why issuance splits into four layers
+
+Earlier drafts combined `CertificatePolicy` directly with `ServerCertificateInstance`. That design mixes transient ACME errors into operator intent and complicates retries. Certguard splits issuance into four records that match the hierarchy in cert-manager's [ACME Orders and Challenges](https://cert-manager.io/docs/concepts/acme-orders-challenges/).
+
+1. `CertificatePolicy` defines the domain names, CA environment, and renewal rules that an operator wants.
+2. `CertificateRequest` represents one CSR from one agent for a single onboarding or renewal cycle.
+3. `Order` tracks one immutable ACME order at the CA. Parameter changes create a new `Order` instead of editing the old row.
+4. `Challenge` tracks validation for one identifier inside an `Order`.
+
+Separating `Order` from `ServerCertificateInstance` keeps issuance failures separate from deployment failures. An `nginx -t` failure never triggers a new ACME order.
+
+## Why ARI and rate-limit budgets drive renewals
+
+CA/Browser Forum [Ballot SC-081v3](https://cabforum.org/2025/04/11/ballot-sc081v3-introduce-schedule-of-reducing-validity-and-data-reuse-periods/) reduces maximum public TLS certificate validity from 398 days to 47 days between March 2026 and March 2029. Shorter lifetimes break fixed renewal timers, especially during mass revocations.
+
+Certguard polls ACME Renewal Information (ARI), defined in [RFC 9773](https://www.rfc-editor.org/rfc/rfc9773.html). For each active certificate, the controller builds a `CertID` from the base64url Authority Key Identifier and the serial number. Let's Encrypt documents that format in its [guide to integrating ARI](https://letsencrypt.org/2024/04/25/guide-to-integrating-ari-into-existing-acme-clients). The controller queries the CA `renewalInfo` endpoint and persists `Retry-After`. It picks a random time inside `suggestedWindow` and sets `replaces` on the new ACME order.
+
+Let's Encrypt enforces a global limit of 5 certificates per exact set of identifiers every 7 days across all accounts. According to [Let's Encrypt Rate Limits](https://letsencrypt.org/docs/rate-limits/), an eligible ARI renewal with `replaces` is exempt from rate limits once per certificate lifecycle. Non-ARI renewals and initial multi-server rollouts still count against the global cap.
+
+That rule clashes with per-server private keys. If 6 target servers generate unique keys and CSRs for the same identifier set within 7 days, the sixth order hits the cap. Certguard counts issuances per sorted identifier set inside `RateLimitBucket`. That tracker blocks runaway retry loops and forces an explicit operator decision before onboarding a sixth target server within 7 days.
+
+Let's Encrypt turned off its OCSP service on August 6, 2025, and moved revocation to CRLs. See [OCSP Service Has Reached End of Life](https://letsencrypt.org/2025/08/06/ocsp-service-has-reached-end-of-life). Certguard skips OCSP Must-Staple toggles and OCSP health checks.
+
+## Why DNS validation uses CNAME delegation
+
+Standard DNS-01 validation puts production DNS API tokens on target servers. One leaked token lets an attacker alter any record in the production zone.
+
+Certguard isolates DNS write access behind a delegated CNAME record. That design matches [acme-dns](https://github.com/acme-dns/acme-dns). The operator creates one `_acme-challenge.example.com` CNAME pointing to a name in an isolated zone such as `example-com.acme-verify.net`. The controller stores a scoped Cloudflare API token only for that validation zone. Let's Encrypt follows the CNAME during every issuance and renewal.
+
+DNS-01 carries two operational traps. Wildcard and apex names in the same order share `_acme-challenge.example.com`. The solver must add and delete single TXT values rather than overwrite the full record set. Operators should also consider CAA records with `accounturi` and `validationmethods` from [RFC 8657](https://www.rfc-editor.org/rfc/rfc8657.html). Those parameters bind issuance to one ACME account and validation method when DNSSEC is enabled.
+
+An IETF draft named [draft-ietf-acme-dns-persist](https://datatracker.ietf.org/doc/draft-ietf-acme-dns-persist/) proposes `dns-persist-01`. That challenge replaces per-renewal TXT writes with one persistent DNS record. The draft is at revision `-04` and is not a finalized RFC. Certguard puts DNS validation behind a `ChallengeSolver` interface so a future `dns-persist-01` solver can plug in without changing `Order` code.
+
+## Why keys stay on target servers and how agents prove identity
+
+A CSR signature proves possession of a private key. That signature does not prove which target server created the key. An attacker who copies a CSR could submit it from another machine.
+
+Certguard borrows two controls from [RFC 7030](https://www.rfc-editor.org/rfc/rfc7030.html) and [SPIRE Concepts](https://spiffe.io/docs/latest/spire-about/spire-concepts/).
+
+- **Node attestation with join tokens.** Node attestation proves a target server's identity during initial setup. The **Add server** modal creates a single-use, short-lived `AgentJoinToken` in the style of SPIRE's [`join_token` node attestor](https://github.com/spiffe/spire/blob/main/doc/plugin_server_nodeattestor_jointoken.md). The agent exchanges that token once for an mTLS client certificate from the agent CA. The installer passes the token through standard input or a mode `0600` temporary file to keep it out of process lists and shell history.
+- **Session-bound proof of possession and renewal.** The controller binds each domain CSR to the authenticated mTLS session identity of the submitting `Agent`. That check blocks cross-server CSR substitution. Before the agent client certificate expires, the agent re-enrolls over its active mTLS connection. That request follows the `/simplereenroll` flow in RFC 7030.
+
+The agent CA introduces a second PKI inside Certguard. Operators must store and back up its key separately from target server keys. The controller checks agent revocation status on every WebSocket connect so operators can drop a compromised target server immediately.
+
+## Why atomic directory swaps and compensating rollbacks protect reloads
+
+Replacing `fullchain.crt` and `private.key` with two separate `rename()` calls leaves a race window. A proxy that reads files during that gap pairs the new certificate with the old key and fails TLS handshakes.
+
+Certguard uses one atomic symlink swap, modeled on Kubernetes [`AtomicWriter`](https://github.com/kubernetes/kubernetes/blob/master/pkg/volume/util/atomic_writer.go) and the `live` symlink layout in the [Certbot User Guide](https://eff-certbot.readthedocs.io/en/stable/using.html). The agent writes each new certificate and key into an immutable revision directory. It calls `fsync`, validates the proxy configuration, and runs one atomic `rename()` on the `current` symlink.
+
+Proxy reloads do not finish instantaneously. As [Controlling nginx](https://nginx.org/en/docs/control.html) documents, a `HUP` signal starts new worker processes. Old worker processes close listen sockets, finish active client requests, and exit. A single probe run right after `systemctl reload nginx` may hit a draining worker or a default virtual host. The agent therefore opens fresh TCP sockets to the configured listen address and SNI across a bounded retry window. Each probe checks the leaf fingerprint, chain validity, and expiry date.
+
+When reload or TLS verification fails, Certguard runs a compensating transaction from the [Saga pattern](https://microservices.io/patterns/data/saga.html). A compensating transaction reverses a completed local step with a second action. The agent points `current` back to `previous_revision`, reloads, and verifies the old fingerprint. Unlike a database rollback, CA issuance and rate-limit consumption cannot reverse. Keeping issuance state intact means a deployment retry never requests another certificate from the CA.
+
+## Why the agent starts in Python and moves to Go
+
+A Python agent built with `asyncio` shares schemas and test code with the controller. Idle memory sits near 25 to 50 MB RAM, which suits early development. After the WebSocket contract stabilizes, a single static Go binary removes the Python runtime requirement on target servers. That Go agent targets 5 to 15 MB idle RAM with the same fenced JSON protocol.
+
+## Neighboring systems and where analogies break
+
+Three neighboring fields inform Certguard. Each analogy stops at a clear boundary.
+
+- **Kubernetes operators.** Level-based reconciliation, `observedGeneration`, layered resources, and `AtomicWriter` symlink swaps carry over directly. Kubernetes assumes a shared cluster trust root, stores secrets centrally, and stops at projecting files without a live TLS probe.
+- **Zero-trust node identity and device enrollment.** Node attestation, single-use join tokens, proof of possession, and separate enrollment and renewal flows carry over directly. Those systems issue internal private-CA identities instead of public certificates governed by DNS validation and CA rate limits.
+- **Transactional releases and sagas.** Transactional outboxes, idempotent delivery, fencing tokens, immutable revision directories, and compensating rollbacks carry over directly. Proxy reloads drain asynchronously across worker processes, and CA issuance cannot reverse.
