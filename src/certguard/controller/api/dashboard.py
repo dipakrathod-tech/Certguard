@@ -1913,6 +1913,7 @@ async def revoke_agent_endpoint(agent_id: str, request: Request) -> AgentDto:
 
 
 _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_HOST_PORT_RE = re.compile(r"[0-9]{1,5}")
 
 
 def _validate_host_header(raw_host: str) -> str:
@@ -1940,6 +1941,8 @@ def _validate_host_header(raw_host: str) -> str:
             if not remainder.startswith(":"):
                 raise _reject()
             port_str = remainder[1:]
+        if "%" in host_part:
+            raise _reject()
         try:
             ipaddress.IPv6Address(host_part)
         except ValueError as exc:
@@ -1956,9 +1959,14 @@ def _validate_host_header(raw_host: str) -> str:
         labels = host_part.split(".")
         if any(not _HOST_LABEL_RE.fullmatch(label) for label in labels):
             raise _reject()
+        if all(label.isascii() and label.isdigit() for label in labels):
+            try:
+                ipaddress.IPv4Address(host_part)
+            except ValueError as exc:
+                raise _reject() from exc
 
     if port_str is not None:
-        if not port_str.isdigit():
+        if not _HOST_PORT_RE.fullmatch(port_str):
             raise _reject()
         port_num = int(port_str)
         if port_num < 1 or port_num > 65535:
