@@ -1,7 +1,7 @@
 [project]
 name = "certguard"
 version = "0.1.0"
-description = "Add your description here"
+description = "Self-hosted TLS certificate lifecycle manager with per-server keys, delegated DNS-01 validation, and live TLS verification."
 readme = "README.md"
 authors = [
     { name = "Dipak Rathod", email = "dipakrathod.tech@gmail.com" }
