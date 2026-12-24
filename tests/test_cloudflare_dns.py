@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
+import dns.asyncresolver
+import dns.resolver
 import httpx
 import pytest
 
@@ -309,6 +311,8 @@ async def test_zone_auto_resolution_walks_labels_and_caches_suffix() -> None:
         "_acme-challenge.a.example.com",
         "a.example.com",
         "example.com",
+        "_acme-challenge.b.example.com",
+        "b.example.com",
     ]
     assert created == [
         "_acme-challenge.a.example.com",
@@ -353,3 +357,69 @@ async def test_caller_owned_http_client_is_not_closed() -> None:
                 )
             )
         assert client.is_closed is False
+
+
+@pytest.mark.parametrize(
+    "exc_cls",
+    [
+        dns.resolver.NXDOMAIN,
+        dns.resolver.NoAnswer,
+        dns.resolver.NoNameservers,
+        dns.resolver.LifetimeTimeout,
+    ],
+)
+async def test_default_txt_lookup_handles_resolver_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    exc_cls: type[Exception],
+) -> None:
+    async def failing_resolve(self: object, *args: object, **kwargs: object) -> object:
+        raise exc_cls()
+
+    monkeypatch.setattr(dns.asyncresolver.Resolver, "resolve", failing_resolve)
+    solver = CloudflareDnsSolver(
+        SECRET_TOKEN,
+        zone_id=ZONE_ID,
+        nameservers=["192.0.2.1"],
+    )
+    assert await solver.verify_propagation(CHALLENGE_NAME, "token-value") is False
+
+
+async def test_zone_auto_resolution_prefers_more_specific_zone_over_cached_parent() -> None:
+    zones = {
+        "example.com": "zone-parent",
+        "sub.example.com": "zone-sub",
+    }
+    post_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/client/v4/zones":
+            name = request.url.params["name"]
+            zone_id = zones.get(name)
+            result = [{"id": zone_id}] if zone_id is not None else []
+            return httpx.Response(200, json={"success": True, "result": result})
+        if request.method == "GET" and request.url.path.endswith("/dns_records"):
+            return httpx.Response(
+                200,
+                json={"success": True, "result": [], "result_info": {"total_pages": 1}},
+            )
+        if request.method == "POST" and request.url.path.endswith("/dns_records"):
+            post_paths.append(request.url.path)
+            return httpx.Response(
+                200,
+                json={"success": True, "result": {"id": f"rec-{len(post_paths)}"}},
+            )
+        raise AssertionError(f"unexpected request: {request.method} {request.url}")
+
+    async with CloudflareDnsSolver(
+        SECRET_TOKEN,
+        transport=httpx.MockTransport(handler),
+    ) as solver:
+        ref_parent = await solver.present("_acme-challenge.example.com", "v1")
+        ref_sub = await solver.present("_acme-challenge.sub.example.com", "v2")
+
+    assert ref_parent.zone_id == "zone-parent"
+    assert ref_sub.zone_id == "zone-sub"
+    assert post_paths == [
+        "/client/v4/zones/zone-parent/dns_records",
+        "/client/v4/zones/zone-sub/dns_records",
+    ]
