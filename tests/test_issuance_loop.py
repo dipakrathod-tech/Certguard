@@ -1737,3 +1737,125 @@ async def test_rate_limit_subproblem_mentioning_replacement_does_not_fallback(
             assert len(failed_logs) == 1
             assert failed_logs[0].detail_json["replaces_rejected"] is False
             assert failed_logs[0].detail_json["backoff_seconds"] == 30.0
+
+
+async def test_ari_replacement_prefers_higher_generation_over_random_id_on_tied_created_at(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    clock = _MutableClock(now)
+    identifiers = ("example.com", "*.example.com")
+    async with await _init_store(tmp_path) as store:
+        await _seed_instance(
+            store,
+            now=now,
+            identifiers=identifiers,
+            request_id="req-gen1",
+            generation=1,
+        )
+        gen1_pem = _make_leaf_cert_pem(
+            identifiers,
+            serial_number=3001,
+            not_before=now - timedelta(days=30),
+            not_after=now + timedelta(days=60),
+        )
+        gen2_pem = _make_leaf_cert_pem(
+            identifiers,
+            serial_number=3002,
+            not_before=now - timedelta(days=30),
+            not_after=now + timedelta(days=60),
+        )
+        gen2_cert_id = compute_cert_id(gen2_pem)
+        async with store.write() as session:
+            session.add(
+                Order(
+                    id="order-gen1",
+                    request_id="req-gen1",
+                    order_url="https://acme.test/order/gen1",
+                    status="valid",
+                    replaces_cert_id=None,
+                    expires_at=now + timedelta(days=7),
+                    certificate_chain_pem=gen1_pem,
+                    created_at=now,
+                )
+            )
+            await session.flush()
+            session.add(
+                IssuedCert(
+                    id="f" * 32,
+                    instance_id="inst-1",
+                    order_id="order-gen1",
+                    cert_id=compute_cert_id(gen1_pem),
+                    leaf_fingerprint_sha256="1" * 64,
+                    not_after=now + timedelta(days=60),
+                    fullchain_pem=gen1_pem,
+                    ari_window_start=now - timedelta(minutes=5),
+                    ari_window_end=now + timedelta(days=2),
+                    ca_environment="production",
+                    account_url="https://acme.test/acct/1",
+                    created_at=now,
+                )
+            )
+            session.add(
+                CertificateRequest(
+                    id="req-gen2",
+                    instance_id="inst-1",
+                    generation=2,
+                    csr_pem=_make_csr_pem(identifiers),
+                    public_key_spki_sha256="2" * 64,
+                    submitted_by_agent_id="agent-1",
+                    created_at=now,
+                )
+            )
+            await session.flush()
+            session.add(
+                Order(
+                    id="order-gen2",
+                    request_id="req-gen2",
+                    order_url="https://acme.test/order/gen2",
+                    status="valid",
+                    replaces_cert_id=None,
+                    expires_at=now + timedelta(days=7),
+                    certificate_chain_pem=gen2_pem,
+                    created_at=now,
+                )
+            )
+            await session.flush()
+            session.add(
+                IssuedCert(
+                    id="0" * 32,
+                    instance_id="inst-1",
+                    order_id="order-gen2",
+                    cert_id=gen2_cert_id,
+                    leaf_fingerprint_sha256="3" * 64,
+                    not_after=now + timedelta(days=60),
+                    fullchain_pem=gen2_pem,
+                    ari_window_start=now - timedelta(minutes=5),
+                    ari_window_end=now + timedelta(days=2),
+                    ca_environment="production",
+                    account_url="https://acme.test/acct/1",
+                    created_at=now,
+                )
+            )
+            instance = await session.get(ServerCertificateInstance, "inst-1")
+            assert instance is not None
+            instance.desired_generation = 3
+            session.add(
+                CertificateRequest(
+                    id="req-gen3",
+                    instance_id="inst-1",
+                    generation=3,
+                    csr_pem=_make_csr_pem(identifiers),
+                    public_key_spki_sha256="4" * 64,
+                    submitted_by_agent_id="agent-1",
+                    created_at=now,
+                )
+            )
+
+        acme = _FakeAcme(store, clock)
+        solver = _FakeSolver(store, propagate=True)
+        loop = IssuanceLoop(store, acme, solver, caa_resolver=_allow_caa, clock=clock)
+
+        summary = await loop.run_once()
+        assert summary.orders_created == 1
+        assert [replaces for _, replaces in acme.create_order_calls] == [gen2_cert_id]
