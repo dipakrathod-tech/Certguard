@@ -97,6 +97,10 @@ async def test_providers_encrypts_secrets_runs_caa_and_tests_webhook(
             assert caa.json()["dnssec_active"] is True
             assert any("accounturi" in line for line in caa.json()["guidance"])
 
+            # Invalid CAA domain returns 400 rather than 502.
+            bad_caa = await client.post("/api/providers/caa-check", json={"identifier": "   "})
+            assert bad_caa.status_code == 400
+
             # Webhook test invokes notifier without exposing URL in response.
             wh = await client.post("/api/providers/webhook/test")
             assert wh.status_code == 200
@@ -358,3 +362,150 @@ async def test_solver_lifecycle_restart_runtime_put_clear_and_zone_edit(
                 assert isinstance(app_rt.state.solver, CloudflareDnsSolver)
     finally:
         await store4.dispose()
+
+
+async def test_webhook_notifier_fires_on_real_failures(tmp_path: Path) -> None:
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    from certguard.controller.acme.provider import AcmeAccount
+    from certguard.controller.db.models import (
+        Agent,
+        CertificatePolicy,
+        CertificateRequest,
+        ServerCertificateInstance,
+    )
+    from certguard.controller.dns.solver import DnsRecordRef
+    from certguard.protocol.messages import DeploymentReported
+
+    class _NoopAcme:
+        account_url = "https://acme.test/acct/1"
+
+        async def ensure_account(self) -> AcmeAccount:
+            return AcmeAccount(account_url=self.account_url, status="valid")
+
+    class _NoopSolver:
+        async def present(self, record_name: str, record_value: str) -> DnsRecordRef:
+            raise AssertionError("should not present")
+
+        async def verify_propagation(self, record_name: str, record_value: str) -> bool:
+            return False
+
+        async def cleanup(self, ref: DnsRecordRef) -> None:
+            return None
+
+    async def _deny_caa(_domain: str) -> CaaQueryResponse:
+        return CaaQueryResponse(
+            records=((0, "issue", "other-ca.example"),),
+            cname_target=None,
+            dnssec_authenticated=False,
+        )
+
+    events: list[str] = []
+
+    def _hook(request: httpx.Request) -> httpx.Response:
+        events.append(str(json.loads(request.content.decode("utf-8"))["event_type"]))
+        return httpx.Response(200)
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    db_path = tmp_path / "wh_fail.db"
+    store = Store(f"sqlite+aiosqlite:///{db_path}")
+    async with store._engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with store.write() as session:
+        session.add(
+            Agent(
+                id="ag-1",
+                hostname="edge-1.internal",
+                mtls_fingerprint="a" * 64,
+                cert_not_after=now + timedelta(days=30),
+                supported_adapters=["nginx"],
+                created_at=now,
+            )
+        )
+        session.add(
+            CertificatePolicy(
+                id="pol-1",
+                identifiers=["blocked.example.com"],
+                ca_environment="production",
+                challenge_method="dns-01",
+                delegated_cname_target="verify.example.net",
+                key_algorithm="ecdsa-p256",
+                rekey=True,
+                caa_check_enabled=True,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.add(
+            ServerCertificateInstance(
+                id="inst-1",
+                policy_id="pol-1",
+                agent_id="ag-1",
+                listen_address="127.0.0.1",
+                listen_port=443,
+                sni_hostname="blocked.example.com",
+                adapter="nginx",
+                deployment_epoch=1,
+                last_attempted_epoch=0,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        await session.flush()
+        session.add(
+            CertificateRequest(
+                id="req-1",
+                instance_id="inst-1",
+                generation=1,
+                csr_pem="-----BEGIN CERTIFICATE REQUEST-----\nAAA\n-----END CERTIFICATE REQUEST-----\n",
+                public_key_spki_sha256="b" * 64,
+                submitted_by_agent_id="ag-1",
+                created_at=now,
+            )
+        )
+
+    cfg = ControllerConfig(database_url=f"sqlite+aiosqlite:///{db_path}", data_dir=tmp_path)
+    box = SecretBox({"k1": os.urandom(32)}, "k1")
+    app = create_app(
+        cfg,
+        store=store,
+        agent_ca=AgentCA.generate(),
+        secret_box=box,
+        acme=_NoopAcme(),  # type: ignore[arg-type]
+        solver=_NoopSolver(),
+        caa_resolver=_deny_caa,
+        notifier=WebhookNotifier(transport=httpx.MockTransport(_hook)),
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://test"
+        ) as client:
+            res = await client.put(
+                "/api/providers",
+                json={"webhook_url": "https://hooks.example.com/alert"},
+            )
+            assert res.status_code == 200
+
+        summary = await app.state.issuance_loop.run_once()
+        assert summary.caa_blocked == 1
+        assert "caa_preflight_blocked" in events
+
+        from certguard.controller.agents.sync import handle_deployment_reported
+
+        applied = await handle_deployment_reported(
+            store,
+            "ag-1",
+            DeploymentReported(
+                instance_id="inst-1",
+                generation=1,
+                deployment_epoch=1,
+                outcome="rolled_back",
+                logs="tls probe failed",
+            ),
+            on_failure=app.state.hub._on_failure,
+        )
+        assert applied is True
+        assert "deployment_rolled_back" in events
+    finally:
+        await store.dispose()

@@ -31,7 +31,7 @@ from certguard.controller.db.store import Store
 from certguard.controller.dns.solver import ChallengeSolver
 from certguard.controller.loops.ari import AriLoop
 from certguard.controller.loops.issuance import IssuanceLoop
-from certguard.controller.notify import WebhookNotifier
+from certguard.controller.notify import WebhookNotifier, dispatch_failure_webhook
 
 logger = logging.getLogger(__name__)
 
@@ -129,12 +129,36 @@ def create_app(
     async def _on_csr_accepted() -> None:
         _wake_issuance()
 
+    async def _on_failure(
+        event_type: str,
+        summary: str,
+        detail: dict[str, Any],
+    ) -> None:
+        current_app = app_ref.get("app")
+        active_notifier: WebhookNotifier = (
+            current_app.state.notifier
+            if current_app is not None
+            else (notifier if notifier is not None else WebhookNotifier())
+        )
+        try:
+            await dispatch_failure_webhook(
+                active_store,
+                active_secret_box,
+                active_notifier,
+                event_type=event_type,
+                summary=summary,
+                detail=detail,
+            )
+        except Exception:
+            logger.exception("failure webhook dispatch raised for %s", event_type)
+
     active_hub = (
         hub
         if hub is not None
         else AgentHub(
             active_store,
             on_csr_accepted=_on_csr_accepted,
+            on_failure=_on_failure,
             revocation_sweep_seconds=config.revocation_sweep_seconds,
             heartbeat_persist_seconds=config.heartbeat_persist_seconds,
             max_message_bytes=config.max_ws_message_bytes,
@@ -157,6 +181,7 @@ def create_app(
             caa_resolver=caa_resolver,
             poll_interval_seconds=issuance_poll_interval_seconds,
             on_state_change=_schedule_notify,
+            on_failure=_on_failure,
         )
 
     def _apply_solver(new_solver: ChallengeSolver | None) -> IssuanceLoop | None:
@@ -179,6 +204,7 @@ def create_app(
             caa_resolver=getattr(current_app.state, "caa_resolver", None),
             poll_interval_seconds=issuance_poll_interval_seconds,
             on_state_change=_schedule_notify,
+            on_failure=_on_failure,
         )
         current_app.state.issuance_loop = new_loop
         active_stop = stop_event_ref["value"]
@@ -193,6 +219,7 @@ def create_app(
             config.acme_directory_url,
             poll_interval_seconds=ari_poll_interval_seconds,
             on_state_change=_schedule_notify,
+            on_failure=_on_failure,
         )
 
     @asynccontextmanager
@@ -278,7 +305,8 @@ def _mount_web_dist(app: FastAPI, web_dist_dir: Path | None) -> None:
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def _serve_spa(full_path: str) -> FileResponse:
-        if full_path == "api" or full_path.startswith("api/"):
+        normalized = full_path.lstrip("/").lower()
+        if normalized == "api" or normalized.startswith("api/"):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="not found")
         if full_path:
             candidate = (dist_root / full_path).resolve()

@@ -37,6 +37,7 @@ from certguard.controller.db.models import (
     CertificatePolicy,
     CertificateRequest,
     Challenge,
+    ControllerSettings,
     IssuedCert,
     Order,
     RateLimitBucket,
@@ -59,6 +60,7 @@ from certguard.controller.projections import (
     LifecycleStepState,
     RateLimitEntryLike,
     classify_audit_event,
+    derive_delegated_cname_target,
     derive_deployment_outcome,
     derive_issuance_status,
     derive_lifecycle_steps,
@@ -239,10 +241,10 @@ class PolicyDto(BaseModel):
 class PolicyCreateRequest(_StrictRequest):
     identifiers: list[str] = Field(min_length=1)
     ca_environment: str = Field(min_length=1, max_length=64)
-    delegated_cname_target: str = Field(min_length=1, max_length=255)
+    delegated_cname_target: str | None = Field(default=None, min_length=1, max_length=255)
     key_algorithm: KeyAlgorithm = "ecdsa-p256"
     rekey: bool = True
-    caa_check_enabled: bool = True
+    caa_check_enabled: bool | None = None
 
     @field_validator("identifiers")
     @classmethod
@@ -259,7 +261,9 @@ class PolicyCreateRequest(_StrictRequest):
 
     @field_validator("delegated_cname_target")
     @classmethod
-    def _clean_cname(cls, value: str) -> str:
+    def _clean_cname(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         try:
             return normalize_dns_name(value)
         except DnsConfigError as exc:
@@ -1186,7 +1190,8 @@ async def _load_certificate_detail(
         and_(
             AuditLog.entity_type == "server_certificate_instance",
             AuditLog.entity_id == inst.id,
-        )
+        ),
+        AuditLog.detail_json["instance_id"].as_string() == inst.id,
     ]
     if all_order_ids:
         clauses.append(
@@ -1219,6 +1224,8 @@ async def _load_certificate_detail(
         issuance_status=bundle.issuance_status,
         deployment=bundle.deployment,
         last_error=inst.last_error,
+        deployment_epoch=inst.deployment_epoch,
+        last_attempted_epoch=inst.last_attempted_epoch,
     )
 
     return CertificateDetailDto(
@@ -1283,24 +1290,50 @@ async def get_certificate_detail(instance_id: str, request: Request) -> Certific
         return await _load_certificate_detail(session, hub, instance_id, now)
 
 
+async def _resolve_policy_defaults(
+    session: AsyncSession,
+    payload: PolicyCreateRequest,
+) -> tuple[str, bool]:
+    settings = await session.get(ControllerSettings, "default")
+    caa_enabled = (
+        payload.caa_check_enabled
+        if payload.caa_check_enabled is not None
+        else (settings.caa_preflight_default_enabled if settings is not None else True)
+    )
+    if payload.delegated_cname_target is not None:
+        return payload.delegated_cname_target, caa_enabled
+    rules = settings.delegated_cname_rules_json if settings is not None else []
+    derived = derive_delegated_cname_target(payload.identifiers[0], rules)
+    if derived is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "delegated_cname_target is required when no delegated CNAME rule matches "
+                f"{payload.identifiers[0]!r}"
+            ),
+        )
+    return derived, caa_enabled
+
+
 @router.post("/policies", response_model=PolicyDto, status_code=status.HTTP_201_CREATED)
 async def create_policy(payload: PolicyCreateRequest, request: Request) -> PolicyDto:
     store: Store = request.app.state.store
     now = utc_now()
     policy_id = uuid4().hex
-    policy = CertificatePolicy(
-        id=policy_id,
-        identifiers=payload.identifiers,
-        ca_environment=payload.ca_environment,
-        challenge_method="dns-01",
-        delegated_cname_target=payload.delegated_cname_target,
-        key_algorithm=payload.key_algorithm,
-        rekey=payload.rekey,
-        caa_check_enabled=payload.caa_check_enabled,
-        created_at=now,
-        updated_at=now,
-    )
     async with store.write() as session:
+        cname_target, caa_enabled = await _resolve_policy_defaults(session, payload)
+        policy = CertificatePolicy(
+            id=policy_id,
+            identifiers=payload.identifiers,
+            ca_environment=payload.ca_environment,
+            challenge_method="dns-01",
+            delegated_cname_target=cname_target,
+            key_algorithm=payload.key_algorithm,
+            rekey=payload.rekey,
+            caa_check_enabled=caa_enabled,
+            created_at=now,
+            updated_at=now,
+        )
         session.add(policy)
         session.add(
             AuditLog(
@@ -1312,7 +1345,7 @@ async def create_policy(payload: PolicyCreateRequest, request: Request) -> Polic
                 detail_json={
                     "identifiers": payload.identifiers,
                     "ca_environment": payload.ca_environment,
-                    "delegated_cname_target": payload.delegated_cname_target,
+                    "delegated_cname_target": cname_target,
                     "key_algorithm": payload.key_algorithm,
                     "rekey": payload.rekey,
                 },
@@ -1515,16 +1548,19 @@ async def create_certificate_with_policy(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"adapter {payload.adapter!r} is not supported by agent {agent.id}",
                 )
+            cname_target, caa_enabled = await _resolve_policy_defaults(
+                session, payload.policy
+            )
             session.add(
                 CertificatePolicy(
                     id=policy_id,
                     identifiers=payload.policy.identifiers,
                     ca_environment=payload.policy.ca_environment,
                     challenge_method="dns-01",
-                    delegated_cname_target=payload.policy.delegated_cname_target,
+                    delegated_cname_target=cname_target,
                     key_algorithm=payload.policy.key_algorithm,
                     rekey=payload.policy.rekey,
-                    caa_check_enabled=payload.policy.caa_check_enabled,
+                    caa_check_enabled=caa_enabled,
                     created_at=now,
                     updated_at=now,
                 )
@@ -1539,7 +1575,7 @@ async def create_certificate_with_policy(
                     detail_json={
                         "identifiers": payload.policy.identifiers,
                         "ca_environment": payload.policy.ca_environment,
-                        "delegated_cname_target": payload.policy.delegated_cname_target,
+                        "delegated_cname_target": cname_target,
                         "key_algorithm": payload.policy.key_algorithm,
                         "rekey": payload.policy.rekey,
                     },
@@ -1970,6 +2006,17 @@ async def _matching_audit_ids_for_query(
     return matched_inst_ids, matched_order_ids, matched_agent_ids
 
 
+def _normalize_query_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _escape_like_pattern(needle: str) -> str:
+    escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
 def _build_audit_where_clauses(
     *,
     category: str,
@@ -1988,7 +2035,15 @@ def _build_audit_where_clauses(
     clauses: list[Any] = []
     cat_events = _events_for_category(category)
     if cat_events is not None:
-        clauses.append(AuditLog.event_type.in_(cat_events))
+        if category == "config":
+            clauses.append(
+                or_(
+                    AuditLog.event_type.in_(cat_events),
+                    AuditLog.event_type.notin_(tuple(AUDIT_EVENT_CLASSIFICATIONS)),
+                )
+            )
+        else:
+            clauses.append(AuditLog.event_type.in_(cat_events))
     if outcome is not None:
         clauses.append(AuditLog.event_type.in_(_events_for_outcome(outcome)))
     if entity_type is not None:
@@ -2000,7 +2055,8 @@ def _build_audit_where_clauses(
             and_(
                 AuditLog.entity_type == "server_certificate_instance",
                 AuditLog.entity_id == instance_id,
-            )
+            ),
+            AuditLog.detail_json["instance_id"].as_string() == instance_id,
         ]
         if scoped_order_ids:
             inst_clauses.append(
@@ -2008,15 +2064,15 @@ def _build_audit_where_clauses(
             )
         clauses.append(or_(*inst_clauses))
     if since is not None:
-        clauses.append(AuditLog.created_at >= since.astimezone(UTC))
+        clauses.append(AuditLog.created_at >= _normalize_query_utc(since))
     if until is not None:
-        clauses.append(AuditLog.created_at <= until.astimezone(UTC))
+        clauses.append(AuditLog.created_at <= _normalize_query_utc(until))
     if query_text:
-        pattern = f"%{query_text}%"
+        pattern = _escape_like_pattern(query_text)
         q_clauses: list[Any] = [
-            AuditLog.event_type.ilike(pattern),
-            AuditLog.actor.ilike(pattern),
-            AuditLog.entity_id.ilike(pattern),
+            AuditLog.event_type.ilike(pattern, escape="\\"),
+            AuditLog.actor.ilike(pattern, escape="\\"),
+            AuditLog.entity_id.ilike(pattern, escape="\\"),
         ]
         if matched_inst_ids:
             q_clauses.append(
@@ -2024,6 +2080,9 @@ def _build_audit_where_clauses(
                     AuditLog.entity_type == "server_certificate_instance",
                     AuditLog.entity_id.in_(matched_inst_ids),
                 )
+            )
+            q_clauses.append(
+                AuditLog.detail_json["instance_id"].as_string().in_(matched_inst_ids)
             )
         if matched_order_ids:
             q_clauses.append(

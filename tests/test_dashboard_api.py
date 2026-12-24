@@ -491,3 +491,296 @@ async def test_join_token_validates_host_header_when_public_url_unset(tmp_path: 
             assert ipv6.json()["controller_url"] == "https://[::1]:8443"
     finally:
         await store.dispose()
+
+
+async def test_provider_defaults_apply_to_policy_and_atomic_creation(tmp_path: Path) -> None:
+    app, store, _hub = await _build_app_and_store(tmp_path)
+    now = datetime.now(UTC).replace(microsecond=0)
+    try:
+        async with store.write() as session:
+            session.add(
+                Agent(
+                    id="ag-1",
+                    hostname="edge-1.internal",
+                    mtls_fingerprint="a" * 64,
+                    cert_not_after=now + timedelta(days=30),
+                    supported_adapters=["nginx"],
+                    created_at=now,
+                )
+            )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://test"
+        ) as client:
+            upd = await client.put(
+                "/api/providers",
+                json={
+                    "caa_preflight_default_enabled": False,
+                    "delegated_cname_rules": [
+                        {"source_suffix": "example.com", "target_zone": "acme-verify.net"}
+                    ],
+                },
+            )
+            assert upd.status_code == 200
+
+            pol = await client.post(
+                "/api/policies",
+                json={
+                    "identifiers": ["api.example.com"],
+                    "ca_environment": "production",
+                },
+            )
+            assert pol.status_code == 201
+            assert pol.json()["caa_check_enabled"] is False
+            assert pol.json()["delegated_cname_target"] == "api-example-com.acme-verify.net"
+
+            no_match = await client.post(
+                "/api/policies",
+                json={
+                    "identifiers": ["api.other.org"],
+                    "ca_environment": "production",
+                },
+            )
+            assert no_match.status_code == 400
+
+            combo = await client.post(
+                "/api/certificates/with-policy",
+                json={
+                    "policy": {
+                        "identifiers": ["web.example.com"],
+                        "ca_environment": "production",
+                    },
+                    "agent_id": "ag-1",
+                    "listen_address": "127.0.0.1",
+                    "listen_port": 443,
+                    "sni_hostname": "web.example.com",
+                    "adapter": "nginx",
+                },
+            )
+            assert combo.status_code == 201
+            assert combo.json()["caa_check_enabled"] is False
+            assert combo.json()["delegated_cname_target"] == "web-example-com.acme-verify.net"
+    finally:
+        await store.dispose()
+
+
+async def test_audit_queries_detail_json_instance_wildcards_naive_tz_and_config_count(
+    tmp_path: Path,
+) -> None:
+    from certguard.controller.db.models import CertificatePolicy
+
+    app, store, _hub = await _build_app_and_store(tmp_path)
+    t_base = datetime(2026, 12, 25, 10, 0, 0, tzinfo=UTC)
+    try:
+        async with store.write() as session:
+            session.add(
+                Agent(
+                    id="ag-1",
+                    hostname="edge-1.internal",
+                    mtls_fingerprint="a" * 64,
+                    cert_not_after=t_base + timedelta(days=30),
+                    supported_adapters=["nginx"],
+                    created_at=t_base,
+                )
+            )
+            session.add(
+                CertificatePolicy(
+                    id="pol-1",
+                    identifiers=["api.example.com"],
+                    ca_environment="production",
+                    challenge_method="dns-01",
+                    delegated_cname_target="verify.example.net",
+                    key_algorithm="ecdsa-p256",
+                    rekey=True,
+                    caa_check_enabled=True,
+                    created_at=t_base,
+                    updated_at=t_base,
+                )
+            )
+            session.add(
+                ServerCertificateInstance(
+                    id="inst-1",
+                    policy_id="pol-1",
+                    agent_id="ag-1",
+                    listen_address="127.0.0.1",
+                    listen_port=443,
+                    sni_hostname="api.example.com",
+                    adapter="nginx",
+                    created_at=t_base,
+                    updated_at=t_base,
+                )
+            )
+            session.add(
+                AuditLog(
+                    id="aud-ov",
+                    actor="controller:operator",
+                    entity_type="rate_limit_bucket",
+                    entity_id="abc123",
+                    event_type="rate_limit_override_enabled",
+                    detail_json={"instance_id": "inst-1"},
+                    created_at=t_base + timedelta(minutes=10),
+                )
+            )
+            session.add(
+                AuditLog(
+                    id="aud-ari",
+                    actor="controller:ari_loop",
+                    entity_type="issued_cert",
+                    entity_id="cert-1",
+                    event_type="ari_poll_failed",
+                    detail_json={"instance_id": "inst-1"},
+                    created_at=t_base + timedelta(minutes=40),
+                )
+            )
+            session.add(
+                AuditLog(
+                    id="aud-unk",
+                    actor="agent:ag-1",
+                    entity_type="controller_settings",
+                    entity_id="default",
+                    event_type="future_custom_event",
+                    detail_json={},
+                    created_at=t_base + timedelta(minutes=5),
+                )
+            )
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://test"
+        ) as client:
+            by_inst = (await client.get("/api/audit-logs?instance_id=inst-1")).json()["items"]
+            assert {r["id"] for r in by_inst} == {"aud-ov", "aud-ari"}
+
+            exp_inst = (await client.get("/api/audit-logs/export?instance_id=inst-1")).json()
+            assert {r["id"] for r in exp_inst} == {"aud-ov", "aud-ari"}
+
+            by_domain = (await client.get("/api/audit-logs?q=api.example.com")).json()["items"]
+            assert {r["id"] for r in by_domain} == {"aud-ov", "aud-ari"}
+
+            detail_events = (await client.get("/api/certificates/inst-1")).json()["audit_events"]
+            assert {r["id"] for r in detail_events} == {"aud-ov", "aud-ari"}
+
+            # LIKE wildcards must be escaped.
+            assert (await client.get("/api/audit-logs?q=%25")).json()["items"] == []
+            assert (await client.get("/api/audit-logs?q=a__1")).json()["items"] == []
+
+            # Naive since must normalize as UTC rather than host local TZ.
+            naive = (await client.get("/api/audit-logs?since=2026-12-25T10:30:00")).json()["items"]
+            utc = (await client.get("/api/audit-logs?since=2026-12-25T10:30:00Z")).json()["items"]
+            assert [r["id"] for r in naive] == [r["id"] for r in utc] == ["aud-ari"]
+
+            # counts.config must equal rows returned by category=config (including unknown events).
+            cfg_page = (await client.get("/api/audit-logs?category=config")).json()
+            assert cfg_page["counts"]["config"] == len(cfg_page["items"])
+            assert "aud-unk" in {r["id"] for r in cfg_page["items"]}
+    finally:
+        await store.dispose()
+
+
+async def test_retry_deploy_resets_lifecycle_steps_to_awaiting_report(tmp_path: Path) -> None:
+    from certguard.controller.db.models import CertificatePolicy
+
+    app, store, _hub = await _build_app_and_store(tmp_path)
+    now = datetime.now(UTC).replace(microsecond=0)
+    try:
+        async with store.write() as session:
+            session.add(
+                Agent(
+                    id="ag-1",
+                    hostname="edge-1.internal",
+                    mtls_fingerprint="a" * 64,
+                    cert_not_after=now + timedelta(days=30),
+                    supported_adapters=["nginx"],
+                    created_at=now,
+                )
+            )
+            session.add(
+                CertificatePolicy(
+                    id="pol-1",
+                    identifiers=["retry.example.com"],
+                    ca_environment="production",
+                    challenge_method="dns-01",
+                    delegated_cname_target="verify.example.net",
+                    key_algorithm="ecdsa-p256",
+                    rekey=True,
+                    caa_check_enabled=True,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            session.add(
+                ServerCertificateInstance(
+                    id="inst-1",
+                    policy_id="pol-1",
+                    agent_id="ag-1",
+                    listen_address="127.0.0.1",
+                    listen_port=443,
+                    sni_hostname="retry.example.com",
+                    adapter="nginx",
+                    desired_generation=1,
+                    deployment_epoch=1,
+                    last_attempted_epoch=1,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            await session.flush()
+            session.add(
+                CertificateRequest(
+                    id="req-1",
+                    instance_id="inst-1",
+                    generation=1,
+                    csr_pem="-----BEGIN CERTIFICATE REQUEST-----\nAAA\n-----END CERTIFICATE REQUEST-----\n",
+                    public_key_spki_sha256="b" * 64,
+                    submitted_by_agent_id="ag-1",
+                    created_at=now,
+                )
+            )
+            await session.flush()
+            session.add(
+                Order(
+                    id="ord-1",
+                    request_id="req-1",
+                    order_url="https://acme.test/order/1",
+                    status="valid",
+                    created_at=now,
+                )
+            )
+            await session.flush()
+            session.add(
+                IssuedCert(
+                    id="cert-1",
+                    instance_id="inst-1",
+                    order_id="ord-1",
+                    cert_id="ari-cert-1",
+                    leaf_fingerprint_sha256="c" * 64,
+                    not_after=now + timedelta(days=90),
+                    fullchain_pem="PEM",
+                    ca_environment="production",
+                    created_at=now,
+                )
+            )
+            session.add(
+                AuditLog(
+                    id="aud-rb",
+                    actor="agent:ag-1",
+                    entity_type="server_certificate_instance",
+                    entity_id="inst-1",
+                    event_type="deployment_rolled_back",
+                    detail_json={"generation": 1, "deployment_epoch": 1, "logs": "tls timeout"},
+                    created_at=now + timedelta(seconds=10),
+                )
+            )
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://test"
+        ) as client:
+            retried = await client.post("/api/certificates/inst-1/retry-deploy")
+            assert retried.status_code == 200
+            detail = (await client.get("/api/certificates/inst-1")).json()
+            assert detail["deployment_outcome"] == "rolled_back"
+            assert [s["state"] for s in detail["lifecycle"][3:]] == [
+                "active",
+                "pending",
+                "pending",
+            ]
+    finally:
+        await store.dispose()
