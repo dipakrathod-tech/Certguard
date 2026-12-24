@@ -218,7 +218,6 @@ def parse_controller_message(raw: str | bytes | Mapping[str, Any]) -> DesiredAge
     data = _decode_mapping(raw)
     if data.get("type") == "desired_state" and "protocol_version" in data:
         version = data["protocol_version"]
-        # Guard against bool because True == 1 in Python.
         if isinstance(version, bool) or not isinstance(version, int) or version != PROTOCOL_VERSION:
             raise UnsupportedProtocolVersionError(
                 f"unsupported protocol_version: {version!r}; expected {PROTOCOL_VERSION}"

@@ -1,5 +1,3 @@
-"""Behavioral tests for AgentCA client certificate issuance and verification."""
-
 from __future__ import annotations
 
 import base64
@@ -412,7 +410,6 @@ def test_verify_session_cert_rejects_invalid_and_revoked_certs() -> None:
         with pytest.raises(AgentCertVerificationError):
             ca.verify_session_cert(bad_der, now=BASE_NOW)  # type: ignore[arg-type]
 
-    # Foreign cert raises verification error (not revoked) even if its digest is listed.
     with pytest.raises(AgentCertVerificationError) as foreign_exc:
         ca.verify_session_cert(
             other_issued.cert_der,

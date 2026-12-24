@@ -17,13 +17,6 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-# Tracks which Store instances already hold a write transaction in this context
-# so nested Store.write() fails loudly instead of deadlocking on _write_lock.
-_ACTIVE_WRITE_STORES: ContextVar[frozenset[int]] = ContextVar(
-    "certguard_active_write_stores",
-    default=frozenset(),
-)
-
 _BEGIN_MODE_OPTION = "sqlite_begin_mode"
 
 
@@ -48,7 +41,10 @@ class Store:
 
         parsed_url = make_url(database_url)
         self._is_sqlite = parsed_url.get_backend_name() == "sqlite"
-        self._store_id = id(self)
+        self._in_write: ContextVar[bool] = ContextVar(
+            f"certguard_store_in_write_{id(self)}",
+            default=False,
+        )
         self._write_lock = asyncio.Lock()
         self._engine: AsyncEngine = create_async_engine(database_url, echo=echo)
 
@@ -97,25 +93,24 @@ class Store:
 
     @asynccontextmanager
     async def write(self) -> AsyncIterator[AsyncSession]:
-        active = _ACTIVE_WRITE_STORES.get()
-        if self._store_id in active:
+        if self._in_write.get():
             raise RuntimeError("nested Store.write() is not allowed")
 
         if self._is_sqlite:
             async with self._write_lock:
-                token = _ACTIVE_WRITE_STORES.set(_ACTIVE_WRITE_STORES.get() | {self._store_id})
+                token = self._in_write.set(True)
                 try:
                     async with self._write_session_factory() as session, session.begin():
                         yield session
                 finally:
-                    _ACTIVE_WRITE_STORES.reset(token)
+                    self._in_write.reset(token)
         else:
-            token = _ACTIVE_WRITE_STORES.set(active | {self._store_id})
+            token = self._in_write.set(True)
             try:
                 async with self._write_session_factory() as session, session.begin():
                     yield session
             finally:
-                _ACTIVE_WRITE_STORES.reset(token)
+                self._in_write.reset(token)
 
     @asynccontextmanager
     async def read(self) -> AsyncIterator[AsyncSession]:

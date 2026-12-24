@@ -490,7 +490,7 @@ async def test_store_validates_init_args_and_disposes_cleanly(tmp_path: Path) ->
     with pytest.raises(ValueError):
         Store(_sqlite_async_url(tmp_path / "x.db"), busy_timeout_ms=-1)
     with pytest.raises(ValueError):
-        Store(_sqlite_async_url(tmp_path / "x.db"), busy_timeout_ms=True)  # type: ignore[arg-type]
+        Store(_sqlite_async_url(tmp_path / "x.db"), busy_timeout_ms=True)
 
     db_path = tmp_path / "dispose.db"
     await _upgrade_head(db_path)

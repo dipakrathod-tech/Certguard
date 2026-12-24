@@ -1,5 +1,3 @@
-"""Controller cryptography: SecretBox AEAD envelopes and AgentCA mTLS PKI."""
-
 from __future__ import annotations
 
 import base64
@@ -500,12 +498,10 @@ class AgentCA:
             raise InvalidCsrError("CSR has an unsupported public key") from None
         csr_pub = _validate_public_key(raw_pub, InvalidCsrError)
 
-        # Never issue an agent certificate valid past its issuing CA certificate.
         not_after = min(
             not_before + timedelta(days=days),
             self._cert.not_valid_after_utc,
         )
-        # Ignore CSR subject and extensions; mint identity and constraints solely from controller input.
         cert = (
             x509.CertificateBuilder()
             .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, agent_id)]))
