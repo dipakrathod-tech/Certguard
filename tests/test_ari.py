@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 import random
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -26,7 +26,7 @@ from certguard.controller.acme.ari import (
 DIRECTORY_URL = "https://acme.example/directory"
 RENEWAL_INFO_URL = "https://acme.example/renewal-info"
 SAMPLE_AKI = bytes.fromhex("aabbccddeeff00112233445566778899aabbccdd")
-NOW = datetime(2026, 12, 24, 19, 0, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 24, 19, 0, 0, tzinfo=UTC)
 
 
 def _b64url_nopad(data: bytes) -> str:
@@ -132,13 +132,13 @@ def test_choose_renewal_time_bounds_seeded_determinism_and_validation() -> None:
     plus_530 = timezone(timedelta(hours=5, minutes=30))
     start = datetime(2026, 12, 25, 5, 30, 0, tzinfo=plus_530)
     end = datetime(2026, 12, 26, 5, 30, 0, tzinfo=plus_530)
-    start_utc = start.astimezone(timezone.utc)
-    end_utc = end.astimezone(timezone.utc)
+    start_utc = start.astimezone(UTC)
+    end_utc = end.astimezone(UTC)
 
     first = choose_renewal_time(start, end, rng=random.Random(42))
     second = choose_renewal_time(start, end, rng=random.Random(42))
     assert first == second
-    assert first.tzinfo == timezone.utc
+    assert first.tzinfo == UTC
     assert start_utc <= first <= end_utc
 
     assert choose_renewal_time(start, start, rng=random.Random(1)) == start_utc
@@ -160,7 +160,7 @@ def test_parse_retry_after_at_handles_delta_date_fallback_and_clamping() -> None
     assert parse_retry_after_at("0", now=NOW) == min_at
     assert (
         parse_retry_after_at("Thu, 24 Dec 2026 20:30:00 GMT", now=NOW)
-        == datetime(2026, 12, 24, 20, 30, 0, tzinfo=timezone.utc)
+        == datetime(2026, 12, 24, 20, 30, 0, tzinfo=UTC)
     )
     assert parse_retry_after_at("Wed, 21 Oct 2015 07:28:00 GMT", now=NOW) == min_at
     assert parse_retry_after_at(None, now=NOW) == default_at
@@ -207,8 +207,8 @@ async def test_client_fetches_caches_directory_and_parses_explanation_url() -> N
         first = await client.get_renewal_info(DIRECTORY_URL, cert_id)
         second = await client.get_renewal_info(DIRECTORY_URL, cert_id)
 
-    expected_start = datetime(2026, 12, 25, 0, 0, 0, tzinfo=timezone.utc)
-    expected_end = datetime(2026, 12, 26, 0, 0, 0, tzinfo=timezone.utc)
+    expected_start = datetime(2026, 12, 25, 0, 0, 0, tzinfo=UTC)
+    expected_end = datetime(2026, 12, 26, 0, 0, 0, tzinfo=UTC)
     assert requests == [
         DIRECTORY_URL,
         f"{RENEWAL_INFO_URL}/{cert_id}",

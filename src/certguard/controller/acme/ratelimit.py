@@ -3,11 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Final
 from uuid import uuid4
 
 from sqlalchemy import delete, select
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from certguard.controller.db.models import RateLimitBucket, utc_now
@@ -49,7 +50,7 @@ def normalize_identifiers(identifiers: Sequence[str]) -> tuple[str, ...]:
     normalized: set[str] = set()
     for item in identifiers:
         if not isinstance(item, str):
-            raise ValueError("each identifier must be a string")
+            raise ValueError("each identifier must be a string")  # noqa: TRY004
         cleaned = item.strip().rstrip(".").lower()
         if not cleaned:
             raise ValueError("identifier must not be empty")
@@ -74,7 +75,7 @@ def _normalize_utc(value: datetime | None) -> datetime:
         or value.utcoffset() is None
     ):
         raise ValueError("now must be a timezone-aware datetime")
-    return value.astimezone(timezone.utc)
+    return value.astimezone(UTC)
 
 
 class RateLimitGate:
@@ -239,4 +240,4 @@ class RateLimitGate:
             )
         )
         await session.flush()
-        return (result.rowcount or 0) > 0
+        return isinstance(result, CursorResult) and (result.rowcount or 0) > 0

@@ -5,7 +5,7 @@ import hashlib
 import math
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from cryptography import x509
@@ -16,13 +16,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from certguard.controller.acme.ari import AriCertIdError, compute_cert_id
 from certguard.controller.acme.provider import (
-    ACMEProvider,
     AcmeAlreadyReplacedError,
     AcmeBadNonceError,
     AcmeChallenge,
     AcmeError,
     AcmeOrder,
     AcmeProtocolError,
+    ACMEProvider,
     AcmeRateLimitError,
     AcmeSubproblem,
 )
@@ -190,7 +190,7 @@ def _serialize_subproblems(
 def _ensure_utc(value: datetime, *, label: str) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{label} must be a timezone-aware datetime")
-    return value.astimezone(timezone.utc)
+    return value.astimezone(UTC)
 
 
 def _validate_interval(value: float, *, label: str) -> float:

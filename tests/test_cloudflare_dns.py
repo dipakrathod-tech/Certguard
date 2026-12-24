@@ -152,6 +152,7 @@ async def test_present_is_additive_and_preserves_sibling_txt_record() -> None:
                 },
             )
         if request.method == "POST" and request.url.path == f"/client/v4/zones/{ZONE_ID}/dns_records":
+            assert isinstance(body, dict)
             new_rec = {"id": "rec-new", **body}
             records.append(new_rec)
             return httpx.Response(200, json={"success": True, "result": new_rec})

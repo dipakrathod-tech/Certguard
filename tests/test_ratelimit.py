@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -25,7 +25,7 @@ from certguard.controller.db import (
     Store,
 )
 
-BASE_TIME = datetime(2026, 12, 24, 19, 0, 0, tzinfo=timezone.utc)
+BASE_TIME = datetime(2026, 12, 24, 19, 0, 0, tzinfo=UTC)
 
 
 def _sqlite_async_url(db_path: Path) -> str:

@@ -4,7 +4,7 @@ import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Literal, Protocol
 
@@ -167,11 +167,11 @@ def parse_retry_after(
         return max(0.0, seconds)
 
     if now is None:
-        reference = datetime.now(timezone.utc)
+        reference = datetime.now(UTC)
     elif now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be a timezone-aware datetime")
     else:
-        reference = now.astimezone(timezone.utc)
+        reference = now.astimezone(UTC)
 
     try:
         parsed = parsedate_to_datetime(stripped)
@@ -179,9 +179,9 @@ def parse_retry_after(
         return None
 
     if parsed.tzinfo is None or parsed.utcoffset() is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
     else:
-        parsed = parsed.astimezone(timezone.utc)
+        parsed = parsed.astimezone(UTC)
 
     return max(0.0, (parsed - reference).total_seconds())
 
@@ -214,7 +214,7 @@ def parse_rfc3339_utc(value: str | None) -> datetime | None:
     except ValueError:
         raise AcmeProtocolError(f"invalid RFC 3339 timestamp: {value!r}") from None
 
-    return parsed.astimezone(timezone.utc)
+    return parsed.astimezone(UTC)
 
 
 class ACMEProvider(Protocol):

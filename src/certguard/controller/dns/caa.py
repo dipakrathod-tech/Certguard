@@ -465,8 +465,10 @@ async def check_caa_preflight(
         rec_tag: Literal["issue", "issuewild"] = "issuewild" if is_wildcard else "issue"
         acct_hint = norm_expected_acct if norm_expected_acct else "<account-uri>"
         guidance = (
-            f'DNSSEC is active with no CAA record: add RFC 8657 0 {rec_tag} '
-            f'"{norm_ca}; accounturi={acct_hint}; validationmethods={norm_method}"',
+            (
+                f'DNSSEC is active with no CAA record: add RFC 8657 0 {rec_tag} '
+                f'"{norm_ca}; accounturi={acct_hint}; validationmethods={norm_method}"'
+            ),
         )
     return CaaPreflightResult(
         identifier=norm_id,

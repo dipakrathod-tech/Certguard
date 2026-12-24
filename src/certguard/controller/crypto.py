@@ -7,7 +7,7 @@ import os
 import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Self
 
 from cryptography import x509
@@ -264,14 +264,14 @@ def _is_valid_agent_id(agent_id: object) -> bool:
 
 def _normalize_utc(value: datetime | None, error_cls: type[AgentCAError]) -> datetime:
     if value is None:
-        return datetime.now(timezone.utc)
+        return datetime.now(UTC)
     if (
         not isinstance(value, datetime)
         or value.tzinfo is None
         or value.utcoffset() is None
     ):
         raise error_cls("timestamp must be a timezone-aware datetime")
-    return value.astimezone(timezone.utc)
+    return value.astimezone(UTC)
 
 
 def _validate_validity_days(validity_days: object) -> int:
@@ -658,18 +658,18 @@ class AgentCA:
 
 __all__ = [
     "AGENT_URI_PREFIX",
+    "DEFAULT_KEY_ID",
+    "MASTER_KEY_ENV",
+    "MASTER_KEY_ID_ENV",
     "AgentCA",
     "AgentCAConfigError",
     "AgentCAError",
     "AgentCertRevokedError",
     "AgentCertVerificationError",
     "CryptoError",
-    "DEFAULT_KEY_ID",
     "DecryptionError",
     "InvalidCsrError",
     "IssuedAgentCert",
-    "MASTER_KEY_ENV",
-    "MASTER_KEY_ID_ENV",
     "SecretBox",
     "SecretBoxConfigError",
     "SecretBoxError",

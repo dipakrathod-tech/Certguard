@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -84,7 +84,7 @@ def _sample_agent(agent_id: str = "agent-1", **overrides: object) -> Agent:
         "id": agent_id,
         "hostname": f"{agent_id}.example.internal",
         "mtls_fingerprint": f"{agent_id:0<64}"[:64],
-        "cert_not_after": datetime(2027, 6, 1, 0, 0, tzinfo=timezone.utc),
+        "cert_not_after": datetime(2027, 6, 1, 0, 0, tzinfo=UTC),
         "supported_adapters": ["nginx"],
     }
     fields.update(overrides)
@@ -498,12 +498,14 @@ async def test_sqlite_pragmas_configured_on_store_connections(tmp_path: Path) ->
     db_path = tmp_path / "pragmas.db"
     await _upgrade_head(db_path)
 
-    async with Store(_sqlite_async_url(db_path), busy_timeout_ms=3456) as store:
-        async with store.read() as session:
-            journal_mode = (await session.execute(text("PRAGMA journal_mode"))).scalar_one()
-            foreign_keys = (await session.execute(text("PRAGMA foreign_keys"))).scalar_one()
-            busy_timeout = (await session.execute(text("PRAGMA busy_timeout"))).scalar_one()
-            synchronous = (await session.execute(text("PRAGMA synchronous"))).scalar_one()
+    async with (
+        Store(_sqlite_async_url(db_path), busy_timeout_ms=3456) as store,
+        store.read() as session,
+    ):
+        journal_mode = (await session.execute(text("PRAGMA journal_mode"))).scalar_one()
+        foreign_keys = (await session.execute(text("PRAGMA foreign_keys"))).scalar_one()
+        busy_timeout = (await session.execute(text("PRAGMA busy_timeout"))).scalar_one()
+        synchronous = (await session.execute(text("PRAGMA synchronous"))).scalar_one()
 
     assert str(journal_mode).lower() == "wal"
     assert foreign_keys == 1
@@ -515,17 +517,19 @@ async def test_write_starts_begin_immediate_before_any_dml(tmp_path: Path) -> No
     db_path = tmp_path / "immediate.db"
     await _upgrade_head(db_path)
 
-    async with Store(_sqlite_async_url(db_path), busy_timeout_ms=5000) as store:
-        async with store.write() as session:
-            # Force connection checkout with read-only SQL; no DML executed.
-            assert (await session.execute(text("SELECT 1"))).scalar_one() == 1
+    async with (
+        Store(_sqlite_async_url(db_path), busy_timeout_ms=5000) as store,
+        store.write() as session,
+    ):
+        # Force connection checkout with read-only SQL; no DML executed.
+        assert (await session.execute(text("SELECT 1"))).scalar_one() == 1
 
-            other = sqlite3.connect(db_path, timeout=0, isolation_level=None)
-            try:
-                with pytest.raises(sqlite3.OperationalError, match="locked"):
-                    other.execute("BEGIN IMMEDIATE")
-            finally:
-                other.close()
+        other = sqlite3.connect(db_path, timeout=0, isolation_level=None)
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                other.execute("BEGIN IMMEDIATE")
+        finally:
+            other.close()
 
 
 async def test_wal_reads_succeed_concurrently_during_open_write(tmp_path: Path) -> None:
@@ -617,7 +621,7 @@ async def test_utc_datetime_normalizes_aware_values_and_rejects_naive(tmp_path: 
 
     plus_530 = timezone(timedelta(hours=5, minutes=30))
     aware_value = datetime(2027, 1, 15, 18, 30, 45, tzinfo=plus_530)
-    expected_utc = datetime(2027, 1, 15, 13, 0, 45, tzinfo=timezone.utc)
+    expected_utc = datetime(2027, 1, 15, 13, 0, 45, tzinfo=UTC)
 
     async with Store(_sqlite_async_url(db_path)) as store:
         async with store.write() as session:
@@ -626,9 +630,9 @@ async def test_utc_datetime_normalizes_aware_values_and_rejects_naive(tmp_path: 
         async with store.read() as session:
             loaded = await session.get(Agent, "agent-utc")
             assert loaded is not None
-            assert loaded.cert_not_after.tzinfo == timezone.utc
+            assert loaded.cert_not_after.tzinfo == UTC
             assert loaded.cert_not_after == expected_utc
-            assert loaded.created_at.tzinfo == timezone.utc
+            assert loaded.created_at.tzinfo == UTC
 
         with pytest.raises(StatementError) as exc_info:
             async with store.write() as session:
@@ -646,7 +650,7 @@ async def test_check_unique_and_foreign_key_constraints(tmp_path: Path) -> None:
     db_path = tmp_path / "constraints.db"
     await _upgrade_head(db_path)
 
-    now = datetime(2026, 12, 24, 18, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 24, 18, 0, tzinfo=UTC)
     later = now + timedelta(hours=1)
 
     async with Store(_sqlite_async_url(db_path)) as store:

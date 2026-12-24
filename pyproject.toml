@@ -20,8 +20,10 @@ dependencies = [
 [dependency-groups]
 dev = [
     "jsonschema>=4.23",
+    "mypy>=2.5.0",
     "pytest>=8.3",
     "pytest-asyncio>=0.25",
+    "ruff>=0.17.8",
 ]
 
 [tool.pytest.ini_options]
@@ -35,3 +37,7 @@ certguard = "certguard:main"
 [build-system]
 requires = ["uv_build>=0.13.10,<0.14.0"]
 build-backend = "uv_build"
+
+[[tool.mypy.overrides]]
+module = ["jsonschema", "jsonschema.*"]
+ignore_missing_imports = true

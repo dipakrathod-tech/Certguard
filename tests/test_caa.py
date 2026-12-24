@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+
 import pytest
 
 from certguard.controller.dns import (
@@ -14,7 +16,7 @@ ACCOUNT_URI = "https://acme-v02.api.letsencrypt.org/acme/acct/123456"
 
 def _make_resolver(
     mapping: dict[str, CaaQueryResponse],
-) -> tuple[list[str], object]:
+) -> tuple[list[str], Callable[[str], Awaitable[CaaQueryResponse]]]:
     queries: list[str] = []
 
     async def resolver(domain: str) -> CaaQueryResponse:
@@ -152,6 +154,7 @@ async def test_parent_walk_skips_iodef_only_child() -> None:
     assert result.reason is None
     assert queries == ["app.example.com"]
 
+
 @pytest.mark.parametrize(
     ("identifier", "child_record", "parent_record"),
     [
@@ -196,7 +199,6 @@ async def test_tree_climb_stops_at_first_non_empty_caa_rrset(
     assert result.guidance == ()
     assert result.reason is None
     assert queries == ["app.example.com"]
-
 
 
 async def test_cname_follow_and_fallback_to_original_parent() -> None:
