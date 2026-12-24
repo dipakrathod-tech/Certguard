@@ -73,6 +73,7 @@ def _sign_manual_cert(
 ) -> bytes:
     ca_cert = x509.load_pem_x509_certificate(ca.export_ca_cert_pem())
     ca_key = serialization.load_pem_private_key(ca.export_private_key_pem(), password=None)
+    assert isinstance(ca_key, (ec.EllipticCurvePrivateKey, rsa.RSAPrivateKey))
     builder = (
         x509.CertificateBuilder()
         .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)]))
