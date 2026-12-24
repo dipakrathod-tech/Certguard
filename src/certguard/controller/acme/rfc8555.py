@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, utils
 
 from certguard.controller.acme.provider import (
     AcmeAccount,
+    AcmeAlreadyReplacedError,
     AcmeAuthorizationStatus,
     AcmeBadNonceError,
     AcmeChallenge,
@@ -30,6 +31,7 @@ from certguard.controller.acme.provider import (
     AcmeOrderStatus,
     AcmeProtocolError,
     AcmeRateLimitError,
+    AcmeSubproblem,
     AcmeTransportError,
     AcmeUnauthorizedError,
     parse_retry_after,
@@ -45,6 +47,8 @@ _CHALLENGE_STATUSES = frozenset({"pending", "processing", "valid", "invalid"})
 _ERR_BAD_NONCE = "urn:ietf:params:acme:error:badNonce"
 _ERR_RATE_LIMITED = "urn:ietf:params:acme:error:rateLimited"
 _ERR_UNAUTHORIZED = "urn:ietf:params:acme:error:unauthorized"
+_ERR_ALREADY_REPLACED = "urn:ietf:params:acme:error:alreadyReplaced"
+_ERR_CONFLICT = "urn:ietf:params:acme:error:conflict"
 
 _P256_COORD_SIZE = 32
 _MAX_NONCE_POOL = 64
@@ -141,11 +145,50 @@ def _format_problem_detail(raw_error: Any) -> str | None:
     return str(raw_error)
 
 
+def _parse_subproblems(raw: Any) -> tuple[AcmeSubproblem, ...]:
+    if not isinstance(raw, list):
+        return ()
+    parsed: list[AcmeSubproblem] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        raw_type = item.get("type")
+        sub_type = raw_type if isinstance(raw_type, str) else None
+        raw_detail = item.get("detail")
+        sub_detail = raw_detail if isinstance(raw_detail, str) else None
+        raw_identifier = item.get("identifier")
+        identifier: str | None = None
+        if isinstance(raw_identifier, dict):
+            ident_value = raw_identifier.get("value")
+            if isinstance(ident_value, str) and ident_value:
+                identifier = ident_value
+        elif isinstance(raw_identifier, str) and raw_identifier:
+            identifier = raw_identifier
+        parsed.append(
+            AcmeSubproblem(
+                error_type=sub_type,
+                detail=sub_detail,
+                identifier=identifier,
+            )
+        )
+    return tuple(parsed)
+
+
+def _is_legacy_conflict_replacement(
+    status: int, error_type: str | None, detail: str | None
+) -> bool:
+    if status != 409 or error_type != _ERR_CONFLICT or detail is None:
+        return False
+    lowered = detail.lower()
+    return "replaces" in lowered or "replacement" in lowered
+
+
 def _parse_error_response(response: httpx.Response) -> AcmeError:
     status = response.status_code
     retry_after = parse_retry_after(response.headers.get("Retry-After"))
     error_type: str | None = None
     detail: str | None = None
+    subproblems: tuple[AcmeSubproblem, ...] = ()
 
     content_type = response.headers.get("Content-Type", "").lower()
     if "json" in content_type:
@@ -158,6 +201,7 @@ def _parse_error_response(response: httpx.Response) -> AcmeError:
                 error_type = body["type"]
             if isinstance(body.get("detail"), str):
                 detail = body["detail"]
+            subproblems = _parse_subproblems(body.get("subproblems"))
 
     message = detail or error_type or f"ACME request failed with HTTP {status}"
     error_cls: type[AcmeError] = AcmeError
@@ -167,6 +211,10 @@ def _parse_error_response(response: httpx.Response) -> AcmeError:
         error_cls = AcmeRateLimitError
     elif error_type == _ERR_UNAUTHORIZED:
         error_cls = AcmeUnauthorizedError
+    elif error_type == _ERR_ALREADY_REPLACED or _is_legacy_conflict_replacement(
+        status, error_type, detail
+    ):
+        error_cls = AcmeAlreadyReplacedError
 
     return error_cls(
         message,
@@ -174,6 +222,7 @@ def _parse_error_response(response: httpx.Response) -> AcmeError:
         error_type=error_type,
         detail=detail,
         retry_after_seconds=retry_after,
+        subproblems=subproblems,
     )
 
 
