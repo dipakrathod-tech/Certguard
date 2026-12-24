@@ -163,6 +163,177 @@ def test_alembic_upgrade_downgrade_upgrade_and_no_metadata_drift(
         sync_engine.dispose()
 
 
+def test_migration_0002_preserves_existing_rows_and_roundtrips(tmp_path: Path) -> None:
+    db_path = tmp_path / "upgrade_0002.db"
+    cfg = _alembic_config(db_path)
+    command.upgrade(cfg, "0001_initial_schema")
+
+    now_iso = "2026-12-24 18:00:00+00:00"
+    later_iso = "2027-03-24 18:00:00+00:00"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute(
+            """
+            INSERT INTO certificate_policies (
+                id, identifiers, ca_environment, challenge_method,
+                delegated_cname_target, key_algorithm, rekey, caa_check_enabled,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "pol-1",
+                '["example.com"]',
+                "letsencrypt-staging",
+                "dns-01",
+                "acme.delegated.example",
+                "ecdsa-p256",
+                1,
+                1,
+                now_iso,
+                now_iso,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO agents (
+                id, hostname, mtls_fingerprint, cert_not_after,
+                supported_adapters, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "agent-1",
+                "agent-1.example.internal",
+                "a" * 64,
+                later_iso,
+                '["nginx"]',
+                now_iso,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO server_certificate_instances (
+                id, policy_id, agent_id, desired_generation, deployment_epoch,
+                observed_generation, last_attempted_epoch, listen_address,
+                listen_port, sni_hostname, adapter, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "inst-1",
+                "pol-1",
+                "agent-1",
+                1,
+                0,
+                0,
+                0,
+                "0.0.0.0",
+                443,
+                "example.com",
+                "nginx",
+                now_iso,
+                now_iso,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO certificate_requests (
+                id, instance_id, generation, csr_pem,
+                public_key_spki_sha256, submitted_by_agent_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "req-1",
+                "inst-1",
+                1,
+                "-----BEGIN CERTIFICATE REQUEST-----\nMIIB\n-----END CERTIFICATE REQUEST-----\n",
+                "b" * 64,
+                "agent-1",
+                now_iso,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO orders (id, request_id, order_url, status, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            ("ord-1", "req-1", "https://acme.example/order/1", "valid", now_iso),
+        )
+        conn.execute(
+            """
+            INSERT INTO issued_certs (
+                id, instance_id, order_id, cert_id,
+                leaf_fingerprint_sha256, not_after, fullchain_pem, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "cert-1",
+                "inst-1",
+                "ord-1",
+                "ari-cert-1",
+                "c" * 64,
+                later_iso,
+                "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+                now_iso,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO rate_limit_buckets (
+                id, identifiers_hash, ca_environment, issued_at,
+                order_id, ari_exempt, operator_override
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("rl-1", "d" * 64, "letsencrypt-staging", now_iso, "ord-1", 0, 0),
+        )
+        conn.commit()
+
+    command.upgrade(cfg, "head")
+    with sqlite3.connect(db_path) as conn:
+        cert_row = conn.execute(
+            """
+            SELECT cert_id, ca_environment, account_url,
+                   ari_replace_attempted_at, ari_replace_rejected_at
+            FROM issued_certs WHERE id = 'cert-1'
+            """
+        ).fetchone()
+        assert cert_row == ("ari-cert-1", None, None, None, None)
+
+        bucket_row = conn.execute(
+            """
+            SELECT order_id, request_id, replaces_cert_id
+            FROM rate_limit_buckets WHERE id = 'rl-1'
+            """
+        ).fetchone()
+        assert bucket_row == ("ord-1", None, None)
+
+    command.downgrade(cfg, "0001_initial_schema")
+    with sqlite3.connect(db_path) as conn:
+        cert_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(issued_certs)").fetchall()
+        }
+        assert "ca_environment" not in cert_cols
+        assert "account_url" not in cert_cols
+        assert "ari_replace_attempted_at" not in cert_cols
+        assert "ari_replace_rejected_at" not in cert_cols
+        assert (
+            conn.execute("SELECT cert_id FROM issued_certs WHERE id = 'cert-1'").fetchone()
+            == ("ari-cert-1",)
+        )
+
+        bucket_cols = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(rate_limit_buckets)").fetchall()
+        }
+        assert "request_id" not in bucket_cols
+        assert "replaces_cert_id" not in bucket_cols
+
+    command.upgrade(cfg, "head")
+    with sqlite3.connect(db_path) as conn:
+        cert_row = conn.execute(
+            "SELECT ca_environment, account_url FROM issued_certs WHERE id = 'cert-1'"
+        ).fetchone()
+        assert cert_row == (None, None)
+
+
 def test_alembic_uses_database_url_env_when_config_is_default(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

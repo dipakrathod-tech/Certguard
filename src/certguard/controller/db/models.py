@@ -347,6 +347,16 @@ class IssuedCert(Base):
         nullable=True,
     )
     ari_explanation_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    ca_environment: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    account_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    ari_replace_attempted_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(),
+        nullable=True,
+    )
+    ari_replace_rejected_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime(),
         nullable=False,
@@ -363,6 +373,7 @@ class RateLimitBucket(Base):
             "ca_environment",
             "issued_at",
         ),
+        Index("ix_rate_limit_buckets_request_id", "request_id"),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -374,6 +385,12 @@ class RateLimitBucket(Base):
         ForeignKey("orders.id"),
         nullable=True,
     )
+    request_id: Mapped[str | None] = mapped_column(
+        String(64),
+        ForeignKey("certificate_requests.id"),
+        nullable=True,
+    )
+    replaces_cert_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     ari_exempt: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     operator_override: Mapped[bool] = mapped_column(
         Boolean,
