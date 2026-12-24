@@ -412,6 +412,17 @@ async def check_caa_preflight(
                     expected_account_uri=norm_expected_acct,
                     dnssec_active=dnssec_active,
                 )
+            if all_node_records:
+                return CaaPreflightResult(
+                    identifier=norm_id,
+                    allowed=True,
+                    dnssec_active=dnssec_active,
+                    matched_domain=current,
+                    effective_tag=None,
+                    records=all_node_records,
+                    guidance=(),
+                    reason=None,
+                )
 
             if resp.cname_target is not None:
                 target = resp.cname_target.strip().rstrip(".").lower()
