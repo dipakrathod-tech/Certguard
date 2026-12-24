@@ -106,15 +106,56 @@ class RateLimitGate:
         is_ari_replace: bool,
         *,
         operator_override: bool = False,
+        request_id: str | None = None,
+        replaces_cert_id: str | None = None,
         now: datetime | None = None,
     ) -> RateLimitBucket:
         """Check local issuance quota and insert a reservation row inside Store.write()."""
         if not isinstance(ca_environment, str) or not ca_environment.strip():
             raise ValueError("ca_environment must not be empty")
+        if request_id is not None and (
+            not isinstance(request_id, str) or not request_id.strip()
+        ):
+            raise ValueError("request_id must not be empty")
+        if replaces_cert_id is not None and (
+            not isinstance(replaces_cert_id, str) or not replaces_cert_id.strip()
+        ):
+            raise ValueError("replaces_cert_id must not be empty")
 
         check_time = _normalize_utc(now)
         identifiers_hash = compute_identifiers_hash(identifiers)
         cutoff = check_time - self._window
+
+        if request_id is not None:
+            existing = (
+                await session.execute(
+                    select(RateLimitBucket)
+                    .where(
+                        RateLimitBucket.request_id == request_id,
+                        RateLimitBucket.order_id.is_(None),
+                    )
+                    .order_by(
+                        RateLimitBucket.issued_at.desc(),
+                        RateLimitBucket.id.desc(),
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                if existing.ari_exempt == is_ari_replace:
+                    existing.replaces_cert_id = replaces_cert_id
+                    existing.operator_override = (
+                        operator_override or existing.operator_override
+                    )
+                    await session.flush()
+                    return existing
+                await session.execute(
+                    delete(RateLimitBucket).where(
+                        RateLimitBucket.id == existing.id,
+                        RateLimitBucket.order_id.is_(None),
+                    )
+                )
+                await session.flush()
 
         result = await session.execute(
             select(RateLimitBucket)
@@ -149,6 +190,8 @@ class RateLimitGate:
             ca_environment=ca_environment,
             issued_at=check_time,
             order_id=None,
+            request_id=request_id,
+            replaces_cert_id=replaces_cert_id,
             ari_exempt=is_ari_replace,
             operator_override=operator_override,
         )
