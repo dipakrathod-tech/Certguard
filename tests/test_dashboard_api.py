@@ -352,3 +352,142 @@ async def test_agents_join_token_revoke_and_audit_pagination_export(
             assert len(exported_rows) == len(exc_page["items"])
     finally:
         await store.dispose()
+
+
+async def test_create_certificate_with_policy_is_atomic(tmp_path: Path) -> None:
+    from sqlalchemy import select
+
+    from certguard.controller.db.models import CertificatePolicy
+
+    app, store, hub = await _build_app_and_store(tmp_path)
+    now = datetime.now(UTC).replace(microsecond=0)
+    try:
+        async with store.write() as session:
+            session.add(
+                Agent(
+                    id="ag-1",
+                    hostname="edge-1.internal",
+                    mtls_fingerprint="a" * 64,
+                    cert_not_after=now + timedelta(days=30),
+                    supported_adapters=["nginx"],
+                    created_at=now,
+                )
+            )
+            session.add(
+                Agent(
+                    id="ag-revoked",
+                    hostname="old-edge.internal",
+                    mtls_fingerprint="b" * 64,
+                    cert_not_after=now + timedelta(days=30),
+                    supported_adapters=["nginx"],
+                    revoked_at=now,
+                    created_at=now,
+                )
+            )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://test"
+        ) as client:
+            bad_adapter = await client.post(
+                "/api/certificates/with-policy",
+                json={
+                    "policy": {
+                        "identifiers": ["orphan1.example.com"],
+                        "ca_environment": "production",
+                        "delegated_cname_target": "verify.example.net",
+                    },
+                    "agent_id": "ag-1",
+                    "listen_address": "127.0.0.1",
+                    "listen_port": 443,
+                    "sni_hostname": "orphan1.example.com",
+                    "adapter": "caddy",
+                },
+            )
+            assert bad_adapter.status_code == 400
+
+            revoked = await client.post(
+                "/api/certificates/with-policy",
+                json={
+                    "policy": {
+                        "identifiers": ["orphan2.example.com"],
+                        "ca_environment": "production",
+                        "delegated_cname_target": "verify.example.net",
+                    },
+                    "agent_id": "ag-revoked",
+                    "listen_address": "127.0.0.1",
+                    "listen_port": 443,
+                    "sni_hostname": "orphan2.example.com",
+                    "adapter": "nginx",
+                },
+            )
+            assert revoked.status_code == 409
+
+            async with store.read() as session:
+                assert list((await session.execute(select(CertificatePolicy))).scalars().all()) == []
+
+            ok = await client.post(
+                "/api/certificates/with-policy",
+                json={
+                    "policy": {
+                        "identifiers": ["good.example.com"],
+                        "ca_environment": "production",
+                        "delegated_cname_target": "verify.example.net",
+                    },
+                    "agent_id": "ag-1",
+                    "listen_address": "127.0.0.1",
+                    "listen_port": 443,
+                    "sni_hostname": "good.example.com",
+                    "adapter": "nginx",
+                },
+            )
+            assert ok.status_code == 201
+            assert ok.json()["primary_domain"] == "good.example.com"
+            hub.notify_agent.assert_awaited()
+    finally:
+        await store.dispose()
+
+
+async def test_join_token_validates_host_header_when_public_url_unset(tmp_path: Path) -> None:
+    db_path = tmp_path / "host.db"
+    store = Store(f"sqlite+aiosqlite:///{db_path}")
+    async with store._engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    cfg = ControllerConfig(
+        database_url=f"sqlite+aiosqlite:///{db_path}",
+        data_dir=tmp_path,
+        public_url=None,
+    )
+    app = create_app(
+        cfg,
+        store=store,
+        agent_ca=AgentCA.generate(),
+        secret_box=SecretBox({"k1": os.urandom(32)}, "k1"),
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://test"
+        ) as client:
+            for bad_host in ("evil.example/x", "evil.com';id #", "user@evil.example", "evil.example?a=1"):
+                res = await client.post(
+                    "/api/agents/join-tokens",
+                    headers={"Host": bad_host},
+                    json={"ttl_seconds": 300},
+                )
+                assert res.status_code == 400, f"expected 400 for Host={bad_host!r}, got {res.status_code}"
+
+            good = await client.post(
+                "/api/agents/join-tokens",
+                headers={"Host": "certs.example.internal:8443"},
+                json={"ttl_seconds": 300},
+            )
+            assert good.status_code == 201
+            assert good.json()["controller_url"] == "https://certs.example.internal:8443"
+
+            ipv6 = await client.post(
+                "/api/agents/join-tokens",
+                headers={"Host": "[::1]:8443"},
+                json={"ttl_seconds": 300},
+            )
+            assert ipv6.status_code == 201
+            assert ipv6.json()["controller_url"] == "https://[::1]:8443"
+    finally:
+        await store.dispose()

@@ -267,8 +267,14 @@ def test_summarize_rate_limit_bucket_excludes_ari_exempt() -> None:
 
 def test_mask_webhook_url_and_summary() -> None:
     masked = mask_webhook_url("https://user:pass@hooks.example.com:8443/alerts/team?token=secret#frag")
-    assert masked == "https://hooks.example.com:8443/alerts/..."
+    assert masked == "https://hooks.example.com:8443/..."
     assert "secret" not in masked
     assert "pass" not in masked
+    assert "alerts" not in masked
+    assert mask_webhook_url("https://ntfy.sh/my-secret-topic-987654") == "https://ntfy.sh/..."
+    assert (
+        mask_webhook_url("https://webhook.site/7f2d0f21-secret-uuid")
+        == "https://webhook.site/..."
+    )
     assert mask_webhook_url("https://hooks.example.com/") == "https://hooks.example.com"
     assert "deployment_epoch to 4" in summarize_audit_event("deploy_retried", {"deployment_epoch": 4})

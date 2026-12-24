@@ -64,7 +64,7 @@ async def test_providers_encrypts_secrets_runs_caa_and_tests_webhook(
             body = updated.json()
             assert body["cloudflare_api_token_configured"] is True
             assert body["webhook_configured"] is True
-            assert body["webhook_url_masked"] == "https://hooks.example.com/alerts/..."
+            assert body["webhook_url_masked"] == "https://hooks.example.com/..."
             assert "cf-secret-token-123" not in updated.text
             assert "hooksecret" not in updated.text
             assert body["delegated_cname_rules"] == [
@@ -111,3 +111,250 @@ async def test_providers_encrypts_secrets_runs_caa_and_tests_webhook(
             assert cleared.json()["solver_configured"] is False
     finally:
         await store.dispose()
+
+
+async def test_solver_lifecycle_restart_runtime_put_clear_and_zone_edit(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from certguard.controller.acme.provider import AcmeAccount, AcmeOrder
+    from certguard.controller.db.models import (
+        Agent,
+        CertificatePolicy,
+        CertificateRequest,
+        ServerCertificateInstance,
+    )
+    from certguard.controller.dns.cloudflare import CloudflareDnsSolver
+    from certguard.controller.dns.solver import DnsRecordRef
+
+    class _StubAcme:
+        account_url = "https://acme.test/acct/1"
+
+        async def ensure_account(self) -> AcmeAccount:
+            return AcmeAccount(account_url=self.account_url, status="valid")
+
+        async def create_order(self, identifiers, *, replaces_cert_id=None) -> AcmeOrder:  # type: ignore[no-untyped-def]
+            return AcmeOrder(
+                order_url="https://acme.test/order/1",
+                status="pending",
+                identifiers=tuple(identifiers),
+                authorizations=("https://acme.test/authz/1",),
+                finalize_url="https://acme.test/finalize/1",
+            )
+
+        async def get_challenges(self, order: AcmeOrder):  # type: ignore[no-untyped-def]
+            from certguard.controller.acme.provider import AcmeChallenge
+
+            return (
+                AcmeChallenge(
+                    identifier="verify.example.net",
+                    wildcard=False,
+                    authorization_url="https://acme.test/authz/1",
+                    authorization_status="pending",
+                    challenge_url="https://acme.test/chall/1",
+                    challenge_type="dns-01",
+                    token="tok-1",
+                    dns_record_name="verify.example.net",
+                    dns_record_value="txt-1",
+                    status="pending",
+                ),
+            )
+
+        async def get_order(self, order_url: str) -> AcmeOrder:
+            raise AssertionError("unexpected get_order")
+
+        async def notify_challenge_ready(self, challenge_url: str):  # type: ignore[no-untyped-def]
+            raise AssertionError("unexpected notify_challenge_ready")
+
+        async def finalize_order(self, finalize_url: str, csr_pem: str) -> AcmeOrder:
+            raise AssertionError("unexpected finalize_order")
+
+        async def download_certificate(self, cert_url: str) -> str:
+            raise AssertionError("unexpected download_certificate")
+
+    class _RecordingSolver:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def present(self, record_name: str, record_value: str) -> DnsRecordRef:
+            self.calls.append(f"present:{record_name}")
+            return DnsRecordRef(
+                zone_id="z1",
+                record_id="r1",
+                record_name=record_name,
+                record_value=record_value,
+            )
+
+        async def verify_propagation(self, record_name: str, record_value: str) -> bool:
+            self.calls.append(f"verify:{record_name}")
+            return False
+
+        async def cleanup(self, ref: DnsRecordRef) -> None:
+            self.calls.append(f"cleanup:{ref.record_name}")
+
+    async def _allow_caa(_domain: str) -> CaaQueryResponse:
+        return CaaQueryResponse(records=(), cname_target=None, dnssec_authenticated=False)
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    db_path = tmp_path / "solver_life.db"
+    cfg = ControllerConfig(database_url=f"sqlite+aiosqlite:///{db_path}", data_dir=tmp_path)
+    box = SecretBox({"k1": os.urandom(32)}, "k1")
+    ca = AgentCA.generate()
+
+    # 1. Clearing token must clear IssuanceLoop._solver so it stops calling the old solver.
+    store = Store(cfg.database_url)
+    async with store._engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with store.write() as session:
+        session.add(
+            Agent(
+                id="ag-1",
+                hostname="edge-1.internal",
+                mtls_fingerprint="a" * 64,
+                cert_not_after=now + timedelta(days=30),
+                supported_adapters=["nginx"],
+                created_at=now,
+            )
+        )
+        session.add(
+            CertificatePolicy(
+                id="pol-1",
+                identifiers=["verify.example.net"],
+                ca_environment="production",
+                challenge_method="dns-01",
+                delegated_cname_target="verify.example.net",
+                key_algorithm="ecdsa-p256",
+                rekey=True,
+                caa_check_enabled=True,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.add(
+            ServerCertificateInstance(
+                id="inst-1",
+                policy_id="pol-1",
+                agent_id="ag-1",
+                listen_address="127.0.0.1",
+                listen_port=443,
+                sni_hostname="verify.example.net",
+                adapter="nginx",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        await session.flush()
+        session.add(
+            CertificateRequest(
+                id="req-1",
+                instance_id="inst-1",
+                generation=1,
+                csr_pem="-----BEGIN CERTIFICATE REQUEST-----\nAAA\n-----END CERTIFICATE REQUEST-----\n",
+                public_key_spki_sha256="b" * 64,
+                submitted_by_agent_id="ag-1",
+                created_at=now,
+            )
+        )
+
+    old_solver = _RecordingSolver()
+    app = create_app(
+        cfg,
+        store=store,
+        agent_ca=ca,
+        secret_box=box,
+        acme=_StubAcme(),  # type: ignore[arg-type]
+        solver=old_solver,
+        caa_resolver=_allow_caa,
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://test"
+        ) as client:
+            cleared = await client.put("/api/providers", json={"cloudflare_api_token": None})
+            assert cleared.status_code == 200
+            assert cleared.json()["solver_configured"] is False
+            await app.state.issuance_loop.run_once()
+            assert old_solver.calls == []
+    finally:
+        await store.dispose()
+
+    # 2. Updating zone_id when secret_box is None must not wipe app.state.solver.
+    store2 = Store(cfg.database_url)
+    async with store2.write() as session:
+        existing = await session.get(ControllerSettings, "default")
+        assert existing is not None
+        existing.cloudflare_api_token_enc = box.encrypt(
+            b"cf-secret", context=b"certguard:cloudflare:api-token"
+        )
+        existing.updated_at = now
+    keep_solver = _RecordingSolver()
+    app_no_box = create_app(
+        cfg,
+        store=store2,
+        agent_ca=ca,
+        secret_box=None,
+        acme=_StubAcme(),  # type: ignore[arg-type]
+        solver=keep_solver,
+        caa_resolver=_allow_caa,
+    )
+    app_no_box.state.secret_box = None
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_no_box), base_url="https://test"
+        ) as client:
+            res = await client.put("/api/providers", json={"cloudflare_zone_id": "zone-new"})
+            assert res.status_code == 200
+            assert res.json()["solver_configured"] is True
+            assert app_no_box.state.solver is keep_solver
+    finally:
+        await store2.dispose()
+
+    # 3. Persisted token hydrated on startup creates and binds IssuanceLoop.
+    store3 = Store(cfg.database_url)
+    app_restart = create_app(
+        cfg,
+        store=store3,
+        agent_ca=ca,
+        secret_box=box,
+        acme=_StubAcme(),  # type: ignore[arg-type]
+        solver=None,
+        caa_resolver=_allow_caa,
+    )
+    try:
+        async with app_restart.router.lifespan_context(app_restart):
+            assert isinstance(app_restart.state.solver, CloudflareDnsSolver)
+            assert app_restart.state.issuance_loop is not None
+    finally:
+        await store3.dispose()
+
+    # 4. Empty DB + acme + solver=None: runtime PUT creates and binds IssuanceLoop.
+    db_rt = tmp_path / "rt.db"
+    cfg_rt = ControllerConfig(database_url=f"sqlite+aiosqlite:///{db_rt}", data_dir=tmp_path)
+    store4 = Store(cfg_rt.database_url)
+    async with store4._engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    app_rt = create_app(
+        cfg_rt,
+        store=store4,
+        agent_ca=ca,
+        secret_box=box,
+        acme=_StubAcme(),  # type: ignore[arg-type]
+        solver=None,
+        caa_resolver=_allow_caa,
+    )
+    try:
+        async with app_rt.router.lifespan_context(app_rt):
+            assert app_rt.state.issuance_loop is None
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app_rt), base_url="https://test"
+            ) as client:
+                put_res = await client.put(
+                    "/api/providers", json={"cloudflare_api_token": "cf-runtime"}
+                )
+                assert put_res.status_code == 200
+                assert put_res.json()["solver_configured"] is True
+                assert app_rt.state.issuance_loop is not None
+                assert isinstance(app_rt.state.solver, CloudflareDnsSolver)
+    finally:
+        await store4.dispose()

@@ -10,7 +10,18 @@ from certguard.controller.notify import WebhookNotifier, validate_webhook_url
 
 def test_validate_webhook_url_rejects_invalid_schemes_and_whitespace() -> None:
     assert validate_webhook_url("https://hooks.example.com/a?b=1") == "https://hooks.example.com/a?b=1"
-    for bad in ("", "   ", "ftp://hooks.example.com", "https://hooks.example.com/a b", "javascript:alert(1)"):
+    for bad in (
+        "",
+        "   ",
+        "ftp://hooks.example.com",
+        "https://hooks.example.com/a b",
+        "javascript:alert(1)",
+        "https://:80/hook",
+        "https://:8443",
+        "https://user:pass@/hook",
+        "http://user:pass@",
+        "https://hooks.example.com:99999/hook",
+    ):
         with pytest.raises(ValueError):
             validate_webhook_url(bad)
 

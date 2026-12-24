@@ -14,13 +14,16 @@ from certguard.controller.dns.caa import CaaLookupError, check_caa_preflight
 from certguard.controller.dns.cloudflare import CloudflareDnsSolver
 from certguard.controller.dns.solver import DnsConfigError, normalize_dns_name
 from certguard.controller.loops.issuance import IssuanceLoop
-from certguard.controller.notify import WebhookNotifier, validate_webhook_url
+from certguard.controller.notify import (
+    WEBHOOK_URL_CONTEXT,
+    WebhookNotifier,
+    validate_webhook_url,
+)
 from certguard.controller.projections import mask_webhook_url
 
 router = APIRouter(prefix="/api/providers")
 
 CLOUDFLARE_TOKEN_CONTEXT = b"certguard:cloudflare:api-token"
-WEBHOOK_URL_CONTEXT = b"certguard:notify:webhook-url"
 _OPERATOR_ACTOR = "controller:operator"
 
 
@@ -277,13 +280,25 @@ async def update_provider_settings(
                 solver_token = None
 
     if "cloudflare_api_token" in fields or "cloudflare_zone_id" in fields:
-        if solver_token is not None:
+        apply_solver = getattr(request.app.state, "apply_solver", None)
+        cleared_token = (
+            "cloudflare_api_token" in fields and payload.cloudflare_api_token is None
+        )
+        if cleared_token:
+            if apply_solver is not None:
+                apply_solver(None)
+            else:
+                request.app.state.solver = None
+                if issuance_loop is not None:
+                    issuance_loop.set_solver(None)
+        elif solver_token is not None:
             new_solver = CloudflareDnsSolver(solver_token, zone_id=solver_zone_id)
-            request.app.state.solver = new_solver
-            if issuance_loop is not None:
-                issuance_loop.set_solver(new_solver)
-        else:
-            request.app.state.solver = None
+            if apply_solver is not None:
+                apply_solver(new_solver)
+            else:
+                request.app.state.solver = new_solver
+                if issuance_loop is not None:
+                    issuance_loop.set_solver(new_solver)
 
     return _build_dto(
         row,
