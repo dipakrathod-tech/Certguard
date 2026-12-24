@@ -1637,6 +1637,18 @@ class IssuanceLoop:
                         now=now,
                     )
                 )
+            if self._on_failure is not None:
+                await self._on_failure(
+                    "dns_cleanup_failed",
+                    f"DNS cleanup failed for {ref.record_name}: {exc}",
+                    {
+                        "instance_id": instance_id,
+                        "order_id": order_id,
+                        "identifier": identifier,
+                        "record_name": ref.record_name,
+                        "error": str(exc),
+                    },
+                )
             return
 
         self._active_dns_refs.pop(key, None)

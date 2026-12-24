@@ -104,20 +104,20 @@ export function NewCertificateDialog({
     }
   }, [open, agents, agentId])
 
-  const firstIdentifier =
-    identifiersText
-      .split(",")
-      .map((s) => s.trim())
-      .find(Boolean) ?? ""
+  const normalizedIdentifiers = Array.from(
+    new Set(
+      identifiersText
+        .split(",")
+        .map((s) => s.trim().replace(/\.+$/, "").toLowerCase())
+        .filter(Boolean),
+    ),
+  ).sort()
+  const firstIdentifier = normalizedIdentifiers[0] ?? ""
   const derivedCname = deriveCnameTarget(firstIdentifier, cnameRules)
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault()
-    const identifiers = identifiersText
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean)
-    if (identifiers.length === 0) {
+    if (normalizedIdentifiers.length === 0) {
       setError("Enter at least one domain identifier.")
       return
     }
@@ -140,7 +140,7 @@ export function NewCertificateDialog({
     try {
       const detail = await api.createCertificateWithPolicy({
         policy: {
-          identifiers,
+          identifiers: normalizedIdentifiers,
           ca_environment: caEnvironment,
           delegated_cname_target: explicitCname || undefined,
           key_algorithm: keyAlgorithm,
@@ -150,7 +150,7 @@ export function NewCertificateDialog({
         agent_id: agentId,
         listen_address: listenAddress,
         listen_port: parsedPort,
-        sni_hostname: sniHostname.trim() || identifiers[0].replace(/^\*\./, ""),
+        sni_hostname: sniHostname.trim() || normalizedIdentifiers[0].replace(/^\*\./, ""),
         adapter,
       })
       setIdentifiersText("")
