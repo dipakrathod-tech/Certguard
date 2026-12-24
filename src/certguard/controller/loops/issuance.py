@@ -1,0 +1,1171 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import math
+from collections.abc import Awaitable, Callable, Collection, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from uuid import uuid4
+
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from certguard.controller.acme.ari import AriCertIdError, compute_cert_id
+from certguard.controller.acme.provider import (
+    ACMEProvider,
+    AcmeChallenge,
+    AcmeError,
+    AcmeOrder,
+    AcmeProtocolError,
+)
+from certguard.controller.acme.ratelimit import RateLimitExceededError, RateLimitGate
+from certguard.controller.db.models import (
+    AuditLog,
+    CertificatePolicy,
+    CertificateRequest,
+    Challenge,
+    IssuedCert,
+    Order,
+    ServerCertificateInstance,
+    utc_now,
+)
+from certguard.controller.db.store import Store
+from certguard.controller.dns.caa import (
+    CaaLookupError,
+    CaaPreflightResult,
+    CaaQueryResponse,
+    check_caa_preflight,
+)
+from certguard.controller.dns.solver import (
+    ChallengeSolver,
+    DnsRecordRef,
+    DnsSolverError,
+    normalize_dns_name,
+)
+
+_AUDIT_ACTOR = "controller:issuance_loop"
+_TERMINAL_AUTHZ_STATUSES = frozenset(
+    {"valid", "invalid", "deactivated", "expired", "revoked"}
+)
+_TERMINAL_CHALLENGE_STATUSES = frozenset({"valid", "invalid"})
+
+
+@dataclass(frozen=True, slots=True)
+class IssuanceTickSummary:
+    processed_requests: int = 0
+    orders_created: int = 0
+    certs_issued: int = 0
+    waiting_dns: int = 0
+    waiting_ca: int = 0
+    rate_limited: int = 0
+    caa_blocked: int = 0
+    failed: int = 0
+
+
+@dataclass(slots=True)
+class _MutableTickCounts:
+    processed_requests: int = 0
+    orders_created: int = 0
+    certs_issued: int = 0
+    waiting_dns: int = 0
+    waiting_ca: int = 0
+    rate_limited: int = 0
+    caa_blocked: int = 0
+    failed: int = 0
+
+    def freeze(self) -> IssuanceTickSummary:
+        return IssuanceTickSummary(
+            processed_requests=self.processed_requests,
+            orders_created=self.orders_created,
+            certs_issued=self.certs_issued,
+            waiting_dns=self.waiting_dns,
+            waiting_ca=self.waiting_ca,
+            rate_limited=self.rate_limited,
+            caa_blocked=self.caa_blocked,
+            failed=self.failed,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _ReconcileTarget:
+    instance_id: str
+    agent_id: str
+    identifiers: tuple[str, ...]
+    ca_environment: str
+    delegated_cname_target: str
+    caa_check_enabled: bool
+    request_id: str
+    csr_pem: str
+    order_id: str | None
+    order_url: str | None
+    order_status: str | None
+    order_certificate_chain_pem: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _OrderReservation:
+    action: str
+    bucket_id: str | None = None
+    replaces_cert_id: str | None = None
+    is_ari_replace: bool = False
+
+
+def _ensure_utc(value: datetime, *, label: str) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{label} must be a timezone-aware datetime")
+    return value.astimezone(timezone.utc)
+
+
+def _validate_interval(value: float, *, label: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise ValueError(f"{label} must be a non-negative finite number")
+    return float(value)
+
+
+async def _wait_for_wakeup(
+    wake_event: asyncio.Event,
+    stop_event: asyncio.Event | None,
+    timeout: float,
+) -> None:
+    waiters: list[asyncio.Task[bool]] = [asyncio.create_task(wake_event.wait())]
+    if stop_event is not None:
+        waiters.append(asyncio.create_task(stop_event.wait()))
+    try:
+        await asyncio.wait(
+            waiters,
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+    finally:
+        for task in waiters:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*waiters, return_exceptions=True)
+
+
+def _make_audit_log(
+    *,
+    entity_type: str,
+    entity_id: str,
+    event_type: str,
+    detail: dict[str, object],
+    now: datetime,
+) -> AuditLog:
+    return AuditLog(
+        id=uuid4().hex,
+        actor=_AUDIT_ACTOR,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        event_type=event_type,
+        detail_json=detail,
+        created_at=now,
+    )
+
+
+def _caa_checked_log(
+    *,
+    instance_id: str,
+    request_id: str,
+    result: CaaPreflightResult,
+    now: datetime,
+) -> AuditLog:
+    return _make_audit_log(
+        entity_type="server_certificate_instance",
+        entity_id=instance_id,
+        event_type="caa_preflight_checked",
+        detail={
+            "request_id": request_id,
+            "identifier": result.identifier,
+            "allowed": result.allowed,
+            "dnssec_active": result.dnssec_active,
+            "matched_domain": result.matched_domain,
+            "effective_tag": result.effective_tag,
+            "guidance": list(result.guidance),
+            "reason": result.reason,
+        },
+        now=now,
+    )
+
+
+async def _resolve_ari_replacement(
+    session: AsyncSession,
+    instance_id: str,
+    now: datetime,
+) -> str | None:
+    latest_issued = (
+        await session.execute(
+            select(IssuedCert)
+            .where(IssuedCert.instance_id == instance_id)
+            .order_by(IssuedCert.created_at.desc(), IssuedCert.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if (
+        latest_issued is None
+        or latest_issued.ari_window_start is None
+        or now < latest_issued.ari_window_start
+    ):
+        return None
+    existing_replacement = (
+        await session.execute(
+            select(Order.id)
+            .where(Order.replaces_cert_id == latest_issued.cert_id)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if existing_replacement is not None:
+        return None
+    return latest_issued.cert_id
+
+
+class IssuanceLoop:
+    """Reconciles desired CertificateRequest rows into IssuedCert rows via ACME DNS-01."""
+
+    def __init__(
+        self,
+        store: Store,
+        acme: ACMEProvider,
+        solver: ChallengeSolver,
+        *,
+        rate_limit_gate: RateLimitGate | None = None,
+        ca_domain: str = "letsencrypt.org",
+        expected_account_uri: str | None = None,
+        caa_resolver: Callable[[str], Awaitable[CaaQueryResponse]] | None = None,
+        caa_nameservers: Sequence[str] | None = None,
+        poll_interval_seconds: float = 5.0,
+        clock: Callable[[], datetime] | None = None,
+        on_state_change: Callable[[str], Awaitable[None]] | None = None,
+    ) -> None:
+        self._store = store
+        self._acme = acme
+        self._solver = solver
+        self._rate_limit_gate = (
+            rate_limit_gate if rate_limit_gate is not None else RateLimitGate()
+        )
+        self._ca_domain = ca_domain
+        self._expected_account_uri = expected_account_uri
+        self._caa_resolver = caa_resolver
+        self._caa_nameservers = (
+            tuple(caa_nameservers) if caa_nameservers is not None else None
+        )
+        self._poll_interval_seconds = _validate_interval(
+            poll_interval_seconds, label="poll_interval_seconds"
+        )
+        self._clock: Callable[[], datetime] = clock if clock is not None else utc_now
+        self._on_state_change = on_state_change
+        self._wake_event = asyncio.Event()
+        self._active_dns_refs: dict[tuple[str, str], DnsRecordRef] = {}
+
+    def wake(self) -> None:
+        self._wake_event.set()
+
+    def _now(self) -> datetime:
+        return _ensure_utc(self._clock(), label="clock()")
+
+    async def run(self, stop_event: asyncio.Event | None = None) -> None:
+        while stop_event is None or not stop_event.is_set():
+            self._wake_event.clear()
+            await self.run_once()
+            if stop_event is not None and stop_event.is_set():
+                break
+            if self._wake_event.is_set():
+                continue
+            await _wait_for_wakeup(
+                self._wake_event,
+                stop_event,
+                self._poll_interval_seconds,
+            )
+
+    async def run_once(
+        self,
+        *,
+        override_request_ids: Collection[str] = (),
+    ) -> IssuanceTickSummary:
+        now = self._now()
+        overrides = frozenset(override_request_ids)
+        targets = await self._load_targets()
+        counts = _MutableTickCounts()
+
+        for target in targets:
+            counts.processed_requests += 1
+            try:
+                await self._reconcile_target(
+                    target,
+                    now=now,
+                    operator_override=(target.request_id in overrides),
+                    counts=counts,
+                )
+            except (AcmeError, DnsSolverError, AriCertIdError) as exc:
+                await self._record_instance_error(
+                    target.instance_id,
+                    event_type="reconciliation_failed",
+                    message=str(exc),
+                    detail={
+                        "request_id": target.request_id,
+                        "order_id": target.order_id,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc),
+                    },
+                    now=now,
+                )
+                counts.failed += 1
+
+        return counts.freeze()
+
+    async def _load_targets(self) -> list[_ReconcileTarget]:
+        targets: list[_ReconcileTarget] = []
+        async with self._store.read() as session:
+            instances = list(
+                (
+                    await session.execute(
+                        select(ServerCertificateInstance).order_by(
+                            ServerCertificateInstance.id.asc()
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for instance in instances:
+                policy = await session.get(CertificatePolicy, instance.policy_id)
+                if policy is None:
+                    continue
+                request = (
+                    await session.execute(
+                        select(CertificateRequest)
+                        .where(
+                            CertificateRequest.instance_id == instance.id,
+                            CertificateRequest.generation == instance.desired_generation,
+                        )
+                        .order_by(
+                            CertificateRequest.created_at.desc(),
+                            CertificateRequest.id.desc(),
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if request is None:
+                    continue
+
+                existing_cert_id = (
+                    await session.execute(
+                        select(IssuedCert.id)
+                        .join(Order, IssuedCert.order_id == Order.id)
+                        .where(Order.request_id == request.id)
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if existing_cert_id is not None:
+                    continue
+
+                order = (
+                    await session.execute(
+                        select(Order)
+                        .where(Order.request_id == request.id)
+                        .order_by(Order.created_at.desc(), Order.id.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+
+                targets.append(
+                    _ReconcileTarget(
+                        instance_id=instance.id,
+                        agent_id=instance.agent_id,
+                        identifiers=tuple(policy.identifiers),
+                        ca_environment=policy.ca_environment,
+                        delegated_cname_target=policy.delegated_cname_target,
+                        caa_check_enabled=policy.caa_check_enabled,
+                        request_id=request.id,
+                        csr_pem=request.csr_pem,
+                        order_id=order.id if order is not None else None,
+                        order_url=order.order_url if order is not None else None,
+                        order_status=order.status if order is not None else None,
+                        order_certificate_chain_pem=(
+                            order.certificate_chain_pem if order is not None else None
+                        ),
+                    )
+                )
+        return targets
+
+    async def _reconcile_target(
+        self,
+        target: _ReconcileTarget,
+        *,
+        now: datetime,
+        operator_override: bool,
+        counts: _MutableTickCounts,
+    ) -> None:
+        order_id = target.order_id
+        order_url = target.order_url
+        order_status = target.order_status
+        cert_chain_pem = target.order_certificate_chain_pem
+        acme_order: AcmeOrder | None = None
+
+        if order_id is None:
+            created = await self._create_order_for_target(
+                target,
+                now=now,
+                operator_override=operator_override,
+                counts=counts,
+            )
+            if created is None:
+                return
+            order_id, acme_order = created
+            order_url = acme_order.order_url
+            order_status = acme_order.status
+
+        assert order_id is not None and order_url is not None
+
+        if order_status == "pending":
+            result = await self._reconcile_pending(
+                target,
+                order_id=order_id,
+                order_url=order_url,
+                acme_order=acme_order,
+                now=now,
+                counts=counts,
+            )
+            if result is None:
+                return
+            acme_order = result
+            order_status = acme_order.status
+
+        if order_status == "ready":
+            if acme_order is None:
+                acme_order = await self._acme.poll_order(order_url)
+            if acme_order.status == "ready":
+                acme_order = await self._acme.finalize_order(acme_order, target.csr_pem)
+                await self._persist_order_status(
+                    order_id=order_id,
+                    status=acme_order.status,
+                    expires_at=acme_order.expires_at,
+                    audit_event="order_finalized",
+                    audit_detail={
+                        "instance_id": target.instance_id,
+                        "request_id": target.request_id,
+                        "order_id": order_id,
+                        "order_url": order_url,
+                        "status": acme_order.status,
+                    },
+                    now=now,
+                )
+            else:
+                await self._persist_order_status(
+                    order_id=order_id,
+                    status=acme_order.status,
+                    expires_at=acme_order.expires_at,
+                    now=now,
+                )
+            order_status = acme_order.status
+
+        if order_status == "processing":
+            acme_order = await self._acme.poll_order(order_url)
+            await self._persist_order_status(
+                order_id=order_id,
+                status=acme_order.status,
+                expires_at=acme_order.expires_at,
+                now=now,
+            )
+            order_status = acme_order.status
+            if order_status == "processing":
+                counts.waiting_ca += 1
+                return
+
+        if order_status == "valid":
+            await self._reconcile_valid(
+                target,
+                order_id=order_id,
+                order_url=order_url,
+                cert_chain_pem=cert_chain_pem,
+                acme_order=acme_order,
+                now=now,
+                counts=counts,
+            )
+            return
+
+        if order_status == "invalid":
+            await self._reconcile_invalid(
+                target,
+                order_id=order_id,
+                order_url=order_url,
+                acme_order=acme_order,
+                now=now,
+                counts=counts,
+            )
+
+    async def _create_order_for_target(
+        self,
+        target: _ReconcileTarget,
+        *,
+        now: datetime,
+        operator_override: bool,
+        counts: _MutableTickCounts,
+    ) -> tuple[str, AcmeOrder] | None:
+        caa_results: list[CaaPreflightResult] = []
+        if target.caa_check_enabled:
+            checked = await self._run_caa_checks(target, now=now, counts=counts)
+            if checked is None:
+                return None
+            caa_results = checked
+
+        reservation = await self._claim_order_slot(
+            target,
+            caa_results=caa_results,
+            operator_override=operator_override,
+            now=now,
+        )
+        if reservation.action == "skip":
+            return None
+        if reservation.action == "rate_limited":
+            counts.rate_limited += 1
+            return None
+
+        assert reservation.bucket_id is not None
+        try:
+            acme_order = await self._acme.create_order(
+                target.identifiers,
+                replaces_cert_id=reservation.replaces_cert_id,
+            )
+        except AcmeError as exc:
+            async with self._store.write() as session:
+                await self._rate_limit_gate.release_reservation(
+                    session, reservation.bucket_id
+                )
+                instance = await session.get(
+                    ServerCertificateInstance, target.instance_id
+                )
+                if instance is not None:
+                    instance.last_error = str(exc)
+                session.add(
+                    _make_audit_log(
+                        entity_type="server_certificate_instance",
+                        entity_id=target.instance_id,
+                        event_type="order_create_failed",
+                        detail={
+                            "request_id": target.request_id,
+                            "replaces_cert_id": reservation.replaces_cert_id,
+                            "error_type": exc.error_type,
+                            "error": str(exc),
+                        },
+                        now=now,
+                    )
+                )
+            counts.failed += 1
+            return None
+
+        new_order_id = uuid4().hex
+        async with self._store.write() as session:
+            order = Order(
+                id=new_order_id,
+                request_id=target.request_id,
+                order_url=acme_order.order_url,
+                status=acme_order.status,
+                replaces_cert_id=reservation.replaces_cert_id,
+                expires_at=acme_order.expires_at,
+                certificate_chain_pem=None,
+                created_at=now,
+            )
+            session.add(order)
+            await session.flush()
+            await self._rate_limit_gate.attach_order(
+                session, reservation.bucket_id, new_order_id
+            )
+            session.add(
+                _make_audit_log(
+                    entity_type="order",
+                    entity_id=new_order_id,
+                    event_type="order_created",
+                    detail={
+                        "instance_id": target.instance_id,
+                        "request_id": target.request_id,
+                        "order_id": new_order_id,
+                        "order_url": acme_order.order_url,
+                        "status": acme_order.status,
+                        "replaces_cert_id": reservation.replaces_cert_id,
+                        "ari_exempt": reservation.is_ari_replace,
+                        "operator_override": operator_override,
+                    },
+                    now=now,
+                )
+            )
+        counts.orders_created += 1
+        return new_order_id, acme_order
+
+    async def _run_caa_checks(
+        self,
+        target: _ReconcileTarget,
+        *,
+        now: datetime,
+        counts: _MutableTickCounts,
+    ) -> list[CaaPreflightResult] | None:
+        results: list[CaaPreflightResult] = []
+        for identifier in target.identifiers:
+            try:
+                res = await check_caa_preflight(
+                    identifier,
+                    ca_domain=self._ca_domain,
+                    challenge_method="dns-01",
+                    expected_account_uri=self._expected_account_uri,
+                    resolver=self._caa_resolver,
+                    nameservers=self._caa_nameservers,
+                )
+            except CaaLookupError as exc:
+                error_msg = f"CAA preflight failed for {identifier}: {exc}"
+                async with self._store.write() as session:
+                    for prior in results:
+                        session.add(
+                            _caa_checked_log(
+                                instance_id=target.instance_id,
+                                request_id=target.request_id,
+                                result=prior,
+                                now=now,
+                            )
+                        )
+                    instance = await session.get(
+                        ServerCertificateInstance, target.instance_id
+                    )
+                    if instance is not None:
+                        instance.last_error = error_msg
+                    session.add(
+                        _make_audit_log(
+                            entity_type="server_certificate_instance",
+                            entity_id=target.instance_id,
+                            event_type="caa_preflight_failed",
+                            detail={
+                                "request_id": target.request_id,
+                                "identifier": identifier,
+                                "error": str(exc),
+                            },
+                            now=now,
+                        )
+                    )
+                counts.failed += 1
+                return None
+            results.append(res)
+
+        blocked = [res for res in results if not res.allowed]
+        if blocked:
+            guidance = [item for res in results for item in res.guidance]
+            dnssec_active = any(res.dnssec_active for res in results)
+            reasons = "; ".join(
+                f"{res.identifier}: {res.reason or 'not authorized'}" for res in blocked
+            )
+            error_msg = f"CAA preflight blocked issuance: {reasons}"
+            if guidance:
+                error_msg = f"{error_msg} ({'; '.join(guidance)})"
+            async with self._store.write() as session:
+                for res in results:
+                    session.add(
+                        _caa_checked_log(
+                            instance_id=target.instance_id,
+                            request_id=target.request_id,
+                            result=res,
+                            now=now,
+                        )
+                    )
+                instance = await session.get(
+                    ServerCertificateInstance, target.instance_id
+                )
+                if instance is not None:
+                    instance.last_error = error_msg
+                session.add(
+                    _make_audit_log(
+                        entity_type="server_certificate_instance",
+                        entity_id=target.instance_id,
+                        event_type="caa_preflight_blocked",
+                        detail={
+                            "request_id": target.request_id,
+                            "dnssec_active": dnssec_active,
+                            "guidance": guidance,
+                            "blocked": [
+                                {
+                                    "identifier": res.identifier,
+                                    "matched_domain": res.matched_domain,
+                                    "effective_tag": res.effective_tag,
+                                    "dnssec_active": res.dnssec_active,
+                                    "reason": res.reason,
+                                }
+                                for res in blocked
+                            ],
+                        },
+                        now=now,
+                    )
+                )
+            counts.caa_blocked += 1
+            return None
+
+        return results
+
+    async def _claim_order_slot(
+        self,
+        target: _ReconcileTarget,
+        *,
+        caa_results: Sequence[CaaPreflightResult],
+        operator_override: bool,
+        now: datetime,
+    ) -> _OrderReservation:
+        async with self._store.write() as session:
+            existing_order_id = (
+                await session.execute(
+                    select(Order.id)
+                    .where(Order.request_id == target.request_id)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing_order_id is not None:
+                return _OrderReservation(action="skip")
+
+            for res in caa_results:
+                session.add(
+                    _caa_checked_log(
+                        instance_id=target.instance_id,
+                        request_id=target.request_id,
+                        result=res,
+                        now=now,
+                    )
+                )
+
+            replaces_cert_id = await _resolve_ari_replacement(
+                session, target.instance_id, now
+            )
+            is_ari_replace = replaces_cert_id is not None
+
+            try:
+                bucket = await self._rate_limit_gate.check_and_reserve(
+                    session,
+                    target.identifiers,
+                    target.ca_environment,
+                    is_ari_replace=is_ari_replace,
+                    operator_override=operator_override,
+                    now=now,
+                )
+            except RateLimitExceededError as exc:
+                instance = await session.get(
+                    ServerCertificateInstance, target.instance_id
+                )
+                if instance is not None:
+                    instance.last_error = str(exc)
+                session.add(
+                    _make_audit_log(
+                        entity_type="server_certificate_instance",
+                        entity_id=target.instance_id,
+                        event_type="rate_limit_blocked",
+                        detail={
+                            "request_id": target.request_id,
+                            "identifiers_hash": exc.identifiers_hash,
+                            "ca_environment": exc.ca_environment,
+                            "used_count": exc.used_count,
+                            "limit": exc.limit,
+                            "retry_after_at": (
+                                exc.retry_after_at.isoformat()
+                                if exc.retry_after_at is not None
+                                else None
+                            ),
+                        },
+                        now=now,
+                    )
+                )
+                return _OrderReservation(action="rate_limited")
+
+            return _OrderReservation(
+                action="reserved",
+                bucket_id=bucket.id,
+                replaces_cert_id=replaces_cert_id,
+                is_ari_replace=is_ari_replace,
+            )
+
+    async def _reconcile_pending(
+        self,
+        target: _ReconcileTarget,
+        *,
+        order_id: str,
+        order_url: str,
+        acme_order: AcmeOrder | None,
+        now: datetime,
+        counts: _MutableTickCounts,
+    ) -> AcmeOrder | None:
+        if acme_order is None:
+            acme_order = await self._acme.poll_order(order_url)
+        challenges = await self._acme.get_challenges(acme_order)
+        delegated_name = normalize_dns_name(target.delegated_cname_target)
+
+        await self._persist_order_and_challenges(
+            order_id=order_id,
+            acme_order=acme_order,
+            challenges=challenges,
+            delegated_name=delegated_name,
+            now=now,
+        )
+
+        waiting_dns = False
+        submitted_any = False
+        any_processing = False
+        for ch in challenges:
+            if ch.status == "processing":
+                any_processing = True
+            if ch.authorization_status != "pending" or ch.status != "pending":
+                continue
+
+            ref = await self._solver.present(delegated_name, ch.dns_record_value)
+            self._active_dns_refs[(order_id, ch.identifier)] = ref
+            propagated = await self._solver.verify_propagation(
+                delegated_name, ch.dns_record_value
+            )
+            if not propagated:
+                waiting_dns = True
+                continue
+
+            resp = await self._acme.submit_challenge_ready(ch)
+            submitted_any = True
+            await self._update_challenge_status(
+                order_id=order_id,
+                identifier=ch.identifier,
+                status=resp.status,
+                last_error=resp.error,
+            )
+
+        if submitted_any or any_processing:
+            acme_order = await self._acme.poll_order(order_url)
+            challenges = await self._acme.get_challenges(acme_order)
+            await self._persist_order_and_challenges(
+                order_id=order_id,
+                acme_order=acme_order,
+                challenges=challenges,
+                delegated_name=delegated_name,
+                now=now,
+            )
+
+        for ch in challenges:
+            if (
+                ch.authorization_status in _TERMINAL_AUTHZ_STATUSES
+                or ch.status in _TERMINAL_CHALLENGE_STATUSES
+            ):
+                await self._cleanup_dns_ref(
+                    target.instance_id, order_id, ch.identifier, now=now
+                )
+
+        if acme_order.status == "pending":
+            if waiting_dns:
+                counts.waiting_dns += 1
+            else:
+                counts.waiting_ca += 1
+            return None
+
+        return acme_order
+
+    async def _reconcile_valid(
+        self,
+        target: _ReconcileTarget,
+        *,
+        order_id: str,
+        order_url: str,
+        cert_chain_pem: str | None,
+        acme_order: AcmeOrder | None,
+        now: datetime,
+        counts: _MutableTickCounts,
+    ) -> None:
+        if cert_chain_pem is None:
+            if acme_order is None or acme_order.certificate_url is None:
+                acme_order = await self._acme.poll_order(order_url)
+            if acme_order.certificate_url is None:
+                raise AcmeProtocolError(
+                    f"valid ACME order {order_url} is missing certificate_url"
+                )
+            fullchain_pem = await self._acme.download_certificate(
+                acme_order.certificate_url
+            )
+            async with self._store.write() as session:
+                order = await session.get(Order, order_id)
+                if order is not None:
+                    order.status = "valid"
+                    if acme_order.expires_at is not None:
+                        order.expires_at = acme_order.expires_at
+                    order.certificate_chain_pem = fullchain_pem
+            cert_chain_pem = fullchain_pem
+
+        cert_id = compute_cert_id(cert_chain_pem)
+        leaf_cert = x509.load_pem_x509_certificate(cert_chain_pem.encode("utf-8"))
+        leaf_der = leaf_cert.public_bytes(serialization.Encoding.DER)
+        leaf_fingerprint_sha256 = hashlib.sha256(leaf_der).hexdigest()
+        not_after = leaf_cert.not_valid_after_utc
+
+        created_issued_cert = False
+        async with self._store.write() as session:
+            existing_issued = (
+                await session.execute(
+                    select(IssuedCert.id)
+                    .where(IssuedCert.order_id == order_id)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing_issued is None:
+                session.add(
+                    IssuedCert(
+                        id=uuid4().hex,
+                        instance_id=target.instance_id,
+                        order_id=order_id,
+                        cert_id=cert_id,
+                        leaf_fingerprint_sha256=leaf_fingerprint_sha256,
+                        not_after=not_after,
+                        fullchain_pem=cert_chain_pem,
+                        created_at=now,
+                    )
+                )
+                instance = await session.get(
+                    ServerCertificateInstance, target.instance_id
+                )
+                if instance is not None:
+                    instance.last_error = None
+                session.add(
+                    _make_audit_log(
+                        entity_type="server_certificate_instance",
+                        entity_id=target.instance_id,
+                        event_type="certificate_issued",
+                        detail={
+                            "request_id": target.request_id,
+                            "order_id": order_id,
+                            "cert_id": cert_id,
+                            "leaf_fingerprint_sha256": leaf_fingerprint_sha256,
+                            "not_after": not_after.isoformat(),
+                        },
+                        now=now,
+                    )
+                )
+                created_issued_cert = True
+
+        await self._cleanup_order_dns_refs(target.instance_id, order_id, now=now)
+
+        if created_issued_cert:
+            if self._on_state_change is not None:
+                await self._on_state_change(target.agent_id)
+            counts.certs_issued += 1
+
+    async def _reconcile_invalid(
+        self,
+        target: _ReconcileTarget,
+        *,
+        order_id: str,
+        order_url: str,
+        acme_order: AcmeOrder | None,
+        now: datetime,
+        counts: _MutableTickCounts,
+    ) -> None:
+        await self._cleanup_order_dns_refs(target.instance_id, order_id, now=now)
+        error_msg = (
+            acme_order.error
+            if acme_order is not None and acme_order.error
+            else f"ACME order {order_url} is invalid"
+        )
+        async with self._store.write() as session:
+            existing_log = (
+                await session.execute(
+                    select(AuditLog.id)
+                    .where(
+                        AuditLog.entity_type == "order",
+                        AuditLog.entity_id == order_id,
+                        AuditLog.event_type == "order_invalid",
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing_log is None:
+                instance = await session.get(
+                    ServerCertificateInstance, target.instance_id
+                )
+                if instance is not None:
+                    instance.last_error = error_msg
+                session.add(
+                    _make_audit_log(
+                        entity_type="order",
+                        entity_id=order_id,
+                        event_type="order_invalid",
+                        detail={
+                            "instance_id": target.instance_id,
+                            "request_id": target.request_id,
+                            "order_id": order_id,
+                            "order_url": order_url,
+                            "error": error_msg,
+                        },
+                        now=now,
+                    )
+                )
+        counts.failed += 1
+
+    async def _persist_order_status(
+        self,
+        *,
+        order_id: str,
+        status: str,
+        expires_at: datetime | None,
+        now: datetime,
+        audit_event: str | None = None,
+        audit_detail: dict[str, object] | None = None,
+    ) -> None:
+        async with self._store.write() as session:
+            order = await session.get(Order, order_id)
+            if order is not None:
+                order.status = status
+                if expires_at is not None:
+                    order.expires_at = expires_at
+            if audit_event is not None and audit_detail is not None:
+                session.add(
+                    _make_audit_log(
+                        entity_type="order",
+                        entity_id=order_id,
+                        event_type=audit_event,
+                        detail=audit_detail,
+                        now=now,
+                    )
+                )
+
+    async def _persist_order_and_challenges(
+        self,
+        *,
+        order_id: str,
+        acme_order: AcmeOrder,
+        challenges: Sequence[AcmeChallenge],
+        delegated_name: str,
+        now: datetime,
+    ) -> None:
+        async with self._store.write() as session:
+            order = await session.get(Order, order_id)
+            if order is not None:
+                order.status = acme_order.status
+                if acme_order.expires_at is not None:
+                    order.expires_at = acme_order.expires_at
+
+            existing_rows = list(
+                (
+                    await session.execute(
+                        select(Challenge)
+                        .where(Challenge.order_id == order_id)
+                        .order_by(Challenge.created_at.asc(), Challenge.id.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            by_identifier = {row.identifier: row for row in existing_rows}
+
+            for ch in challenges:
+                row = by_identifier.get(ch.identifier)
+                if row is None:
+                    row = Challenge(
+                        id=uuid4().hex,
+                        order_id=order_id,
+                        identifier=ch.identifier,
+                        challenge_type="dns-01",
+                        token=ch.token,
+                        dns_record_name=delegated_name,
+                        dns_record_value=ch.dns_record_value,
+                        status=ch.status,
+                        last_error=ch.error,
+                        created_at=now,
+                    )
+                    session.add(row)
+                    by_identifier[ch.identifier] = row
+                else:
+                    row.challenge_type = "dns-01"
+                    row.token = ch.token
+                    row.dns_record_name = delegated_name
+                    row.dns_record_value = ch.dns_record_value
+                    row.status = ch.status
+                    row.last_error = ch.error
+
+    async def _update_challenge_status(
+        self,
+        *,
+        order_id: str,
+        identifier: str,
+        status: str,
+        last_error: str | None,
+    ) -> None:
+        async with self._store.write() as session:
+            row = (
+                await session.execute(
+                    select(Challenge)
+                    .where(
+                        Challenge.order_id == order_id,
+                        Challenge.identifier == identifier,
+                    )
+                    .order_by(Challenge.created_at.desc(), Challenge.id.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if row is not None:
+                row.status = status
+                row.last_error = last_error
+
+    async def _cleanup_order_dns_refs(
+        self,
+        instance_id: str,
+        order_id: str,
+        *,
+        now: datetime,
+    ) -> None:
+        identifiers = [
+            ident for oid, ident in self._active_dns_refs if oid == order_id
+        ]
+        for ident in identifiers:
+            await self._cleanup_dns_ref(instance_id, order_id, ident, now=now)
+
+    async def _cleanup_dns_ref(
+        self,
+        instance_id: str,
+        order_id: str,
+        identifier: str,
+        *,
+        now: datetime,
+    ) -> None:
+        ref = self._active_dns_refs.pop((order_id, identifier), None)
+        if ref is None:
+            return
+        try:
+            await self._solver.cleanup(ref)
+        except DnsSolverError as exc:
+            async with self._store.write() as session:
+                session.add(
+                    _make_audit_log(
+                        entity_type="server_certificate_instance",
+                        entity_id=instance_id,
+                        event_type="dns_cleanup_failed",
+                        detail={
+                            "order_id": order_id,
+                            "identifier": identifier,
+                            "record_name": ref.record_name,
+                            "error": str(exc),
+                        },
+                        now=now,
+                    )
+                )
+
+    async def _record_instance_error(
+        self,
+        instance_id: str,
+        *,
+        event_type: str,
+        message: str,
+        detail: dict[str, object],
+        now: datetime,
+    ) -> None:
+        async with self._store.write() as session:
+            instance = await session.get(ServerCertificateInstance, instance_id)
+            if instance is not None:
+                instance.last_error = message
+            session.add(
+                _make_audit_log(
+                    entity_type="server_certificate_instance",
+                    entity_id=instance_id,
+                    event_type=event_type,
+                    detail=detail,
+                    now=now,
+                )
+            )
