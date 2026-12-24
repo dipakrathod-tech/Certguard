@@ -507,3 +507,66 @@ async def test_ari_error_sets_backoff_and_logs_failure(tmp_path: Path) -> None:
                 assert logs[0].detail_json["next_check_at"] == (
                     now + backoff
                 ).isoformat()
+
+
+async def test_prefers_higher_generation_over_random_id_when_created_at_ties(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    clock = _MutableClock(now)
+    polled_urls: list[str] = []
+
+    async with await _init_store(tmp_path) as store:
+        gen1_cert_id = await _seed_issued_cert(
+            store,
+            now=now,
+            serial_number=2001,
+            generation=1,
+            desired_generation=2,
+            cert_row_id="f" * 32,
+            order_id="order-gen1",
+            request_id="req-gen1",
+            create_instance=True,
+        )
+        gen2_cert_id = await _seed_issued_cert(
+            store,
+            now=now,
+            serial_number=2002,
+            generation=2,
+            desired_generation=2,
+            cert_row_id="0" * 32,
+            order_id="order-gen2",
+            request_id="req-gen2",
+            create_instance=False,
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url) == DIRECTORY_URL:
+                return httpx.Response(200, json={"renewalInfo": RENEWAL_INFO_URL})
+            polled_urls.append(str(request.url))
+            return httpx.Response(
+                200,
+                headers={"Retry-After": "3600"},
+                json={
+                    "suggestedWindow": {
+                        "start": (now - timedelta(hours=2)).isoformat(),
+                        "end": (now - timedelta(minutes=1)).isoformat(),
+                    }
+                },
+            )
+
+        async with AriClient(
+            transport=httpx.MockTransport(handler),
+            clock=clock,
+        ) as ari_client:
+            loop = AriLoop(store, ari_client, DIRECTORY_URL, clock=clock)
+            summary = await loop.run_once()
+            assert summary.polled == 1
+            assert polled_urls == [f"{RENEWAL_INFO_URL}/{gen2_cert_id}"]
+            assert gen1_cert_id not in polled_urls[0]
+            assert summary.renewals_triggered == 1
+
+            async with store.read() as session:
+                instance = await session.get(ServerCertificateInstance, "inst-1")
+                assert instance is not None
+                assert instance.desired_generation == 3
