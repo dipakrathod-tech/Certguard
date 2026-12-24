@@ -63,7 +63,7 @@ That rule clashes with per-server private keys. If 6 target servers generate uni
 
 Let's Encrypt turned off its OCSP service on August 6, 2025, and moved revocation to CRLs. See [OCSP Service Has Reached End of Life](https://letsencrypt.org/2025/08/06/ocsp-service-has-reached-end-of-life). Certguard skips OCSP Must-Staple toggles and OCSP health checks.
 
-One library risk remains before Week 2. Public Gufo ACME examples wrap issuance inside one `sign()` coroutine with callbacks. If Gufo ACME hides step-level order calls, Certguard replaces it with a thin `httpx` and `cryptography` RFC 8555 client behind `ACMEProvider`.
+Certguard implements `Rfc8555Client` in `src/certguard/controller/acme/rfc8555.py` directly behind `ACMEProvider` using `httpx` and `cryptography`. Full Pebble integration tests are deferred to `feat/phase1-agent`.
 
 ## Why DNS validation uses CNAME delegation
 
