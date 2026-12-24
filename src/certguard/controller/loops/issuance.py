@@ -849,7 +849,8 @@ class IssuanceLoop:
                     identifier,
                     ca_domain=self._ca_domain,
                     challenge_method="dns-01",
-                    expected_account_uri=self._expected_account_uri,
+                    expected_account_uri=self._expected_account_uri
+                    or self._acme.account_url,
                     resolver=self._caa_resolver,
                     nameservers=self._caa_nameservers,
                 )
