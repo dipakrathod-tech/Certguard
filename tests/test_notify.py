@@ -26,9 +26,36 @@ def test_validate_webhook_url_rejects_invalid_schemes_and_whitespace() -> None:
         "https://example.com:/hook",
         "https://a\\b/hook",
         "https://evil.com\\@ntfy.sh/secret",
+        "https://xn--/hook",
+        "https://1.2.3.01/hook",
+        "https://\u200bexample.com/hook",
+        "https://999.999.999.999/hook",
+        "https://\uff0e.com/hook",
+        "http://[fe80::1%25eth0]/hook",
+        "https://[fe80::1%eth0]:8443/hook",
+        "https://example..com/hook",
+        "https://-bad.com/hook",
     ):
         with pytest.raises(ValueError):
             validate_webhook_url(bad)
+
+
+async def test_webhook_notifier_converts_invalid_url_and_idna_errors_to_result() -> None:
+    from unittest.mock import patch
+
+    notifier = WebhookNotifier()
+    with patch("certguard.controller.notify.validate_webhook_url", side_effect=lambda u: u):
+        for bad_url in (
+            "https://xn--/hook",
+            "https://1.2.3.01/hook",
+            "https://\u200bexample.com/hook",
+            "https://999.999.999.999/hook",
+            "https://\uff0e.com/hook",
+        ):
+            res = await notifier.send(bad_url, event_type="webhook_test", summary="Test")
+            assert res.ok is False
+            assert res.status_code is None
+            assert res.error is not None
 
 
 async def test_webhook_notifier_sends_payload_and_redacts_secret_errors() -> None:
