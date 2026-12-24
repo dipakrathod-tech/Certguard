@@ -193,6 +193,7 @@ def test_alembic_cli_runs_from_isolated_dir_without_src(tmp_path: Path) -> None:
         env=env,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert upgrade.returncode == 0, upgrade.stderr
 
@@ -211,6 +212,7 @@ def test_alembic_cli_runs_from_isolated_dir_without_src(tmp_path: Path) -> None:
         env=env,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert downgrade.returncode == 0, downgrade.stderr
 
@@ -230,6 +232,7 @@ def test_wheel_packages_alembic_migrations(tmp_path: Path) -> None:
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert result.returncode == 0, result.stderr
 

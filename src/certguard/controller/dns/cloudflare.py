@@ -152,7 +152,7 @@ class CloudflareDnsSolver(ChallengeSolver):
     async def __aenter__(self) -> Self:
         return self
 
-    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
         await self.aclose()
 
     async def aclose(self) -> None:

@@ -5,7 +5,7 @@ import math
 import random
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -51,7 +51,7 @@ class _LatestCertSnapshot:
 def _ensure_utc(value: datetime, *, label: str) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{label} must be a timezone-aware datetime")
-    return value.astimezone(timezone.utc)
+    return value.astimezone(UTC)
 
 
 def _validate_interval(value: float, *, label: str) -> float:
@@ -242,15 +242,16 @@ class AriLoop:
                 selected_at = snap.ari_window_end
             else:
                 cache_key = (snap.cert_id, snap.ari_window_start, snap.ari_window_end)
-                selected_at = self._selected_times.get(cache_key)
-                if selected_at is None:
+                cached = self._selected_times.get(cache_key)
+                if cached is None:
                     effective_start = max(now, snap.ari_window_start)
-                    selected_at = choose_renewal_time(
+                    cached = choose_renewal_time(
                         effective_start,
                         snap.ari_window_end,
                         rng=self._rng,
                     )
-                    self._selected_times[cache_key] = selected_at
+                    self._selected_times[cache_key] = cached
+                selected_at = cached
 
             if now < selected_at:
                 continue

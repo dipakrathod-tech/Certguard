@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from certguard.controller.acme.provider import (
-    ACMEProvider,
     AcmeAccount,
     AcmeAlreadyReplacedError,
     AcmeAuthorizationStatus,
@@ -16,6 +15,7 @@ from certguard.controller.acme.provider import (
     AcmeOrderInvalidError,
     AcmeOrderStatus,
     AcmeProtocolError,
+    ACMEProvider,
     AcmeRateLimitError,
     AcmeSubproblem,
     AcmeTransportError,

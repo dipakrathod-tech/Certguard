@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -445,7 +445,7 @@ async def _allow_caa(_domain: str) -> CaaQueryResponse:
 async def test_happy_path_delegated_dns_additive_and_callback_unlocked(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     async with await _init_store(tmp_path) as store:
         await _seed_instance(store, now=now)
@@ -536,7 +536,7 @@ async def test_happy_path_delegated_dns_additive_and_callback_unlocked(
 async def test_multi_tick_waits_for_dns_propagation_before_submit(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     async with await _init_store(tmp_path) as store:
         await _seed_instance(store, now=now)
@@ -570,7 +570,7 @@ async def test_multi_tick_waits_for_dns_propagation_before_submit(
 async def test_crash_recovery_after_saving_chain_pem_skips_new_order(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     async with await _init_store(tmp_path) as store:
         await _seed_instance(store, now=now)
@@ -615,7 +615,7 @@ async def test_crash_recovery_after_saving_chain_pem_skips_new_order(
 async def test_caa_preflight_block_logs_dnssec_guidance_and_skips_order(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     async with await _init_store(tmp_path) as store:
         await _seed_instance(store, now=now, caa_check_enabled=True)
@@ -672,7 +672,7 @@ async def test_caa_preflight_block_logs_dnssec_guidance_and_skips_order(
 
 
 async def test_caa_lookup_error_records_failure_without_order(tmp_path: Path) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     async with await _init_store(tmp_path) as store:
         await _seed_instance(store, now=now, caa_check_enabled=True)
@@ -706,7 +706,7 @@ async def test_caa_lookup_error_records_failure_without_order(tmp_path: Path) ->
 async def test_rate_limit_blocks_override_and_single_use_ari_exemption(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     identifiers = ("example.com", "*.example.com")
     async with await _init_store(tmp_path) as store:
@@ -858,7 +858,7 @@ async def test_rate_limit_blocks_override_and_single_use_ari_exemption(
 async def test_create_order_failure_releases_unlinked_reservation(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     async with await _init_store(tmp_path) as store:
         await _seed_instance(store, now=now)
@@ -889,7 +889,7 @@ async def test_create_order_failure_releases_unlinked_reservation(
 async def test_invalid_order_logs_once_and_does_not_create_replacement_order(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     async with await _init_store(tmp_path) as store:
         await _seed_instance(store, now=now)
@@ -926,7 +926,7 @@ async def test_invalid_order_logs_once_and_does_not_create_replacement_order(
 
 
 async def test_run_wakes_and_stops_cleanly(tmp_path: Path) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     async with await _init_store(tmp_path) as store:
         await _seed_instance(store, now=now)
@@ -1057,7 +1057,7 @@ async def _fill_non_ari_quota(
 async def test_already_replaced_409_falls_back_to_non_ari_under_quota(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     async with await _init_store(tmp_path) as store:
         cert_row_id, old_cert_id = await _seed_ari_predecessor(store, now=now)
@@ -1164,7 +1164,7 @@ async def test_already_replaced_409_falls_back_to_non_ari_under_quota(
 async def test_already_replaced_409_when_quota_full_blocks_without_retry_loop(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     gate = RateLimitGate(max_certificates=5, window=timedelta(days=7))
     async with await _init_store(tmp_path) as store:
@@ -1229,7 +1229,7 @@ async def test_already_replaced_409_when_quota_full_blocks_without_retry_loop(
 async def test_legacy_conflict_replacement_triggers_same_fallback(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     async with await _init_store(tmp_path) as store:
         cert_row_id, old_cert_id = await _seed_ari_predecessor(store, now=now)
@@ -1274,7 +1274,7 @@ async def test_provenance_and_identifier_overlap_checks_skip_replaces(
     kwargs: dict[str, object],
     client_account_url: str | None,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     async with await _init_store(tmp_path) as store:
         await _seed_ari_predecessor(store, now=now, **kwargs)  # type: ignore[arg-type]
@@ -1301,7 +1301,7 @@ async def test_provenance_and_identifier_overlap_checks_skip_replaces(
 async def test_crash_recovery_stale_ari_bucket_and_non_ari_bucket_reuse(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     gate = RateLimitGate(max_certificates=5, window=timedelta(days=7))
     identifiers = ("example.com", "*.example.com")
@@ -1386,7 +1386,7 @@ async def test_crash_recovery_stale_ari_bucket_and_non_ari_bucket_reuse(
 async def test_create_order_backoff_retry_after_and_attempted_clearing(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
 
     async with await _init_store(tmp_path) as store:
@@ -1529,7 +1529,7 @@ async def test_create_order_backoff_overflow_retry_after_releases_bucket_and_cap
     tmp_path: Path,
     retry_after: float,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     async with await _init_store(tmp_path) as store:
         await _seed_instance(store, now=now)
@@ -1588,7 +1588,7 @@ async def test_create_order_backoff_overflow_retry_after_releases_bucket_and_cap
 async def test_create_order_backoff_respects_large_finite_retry_after(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     async with await _init_store(tmp_path) as store:
         await _seed_instance(store, now=now)
@@ -1647,7 +1647,7 @@ async def test_create_order_backoff_respects_large_finite_retry_after(
 async def test_rejected_identifier_mentioning_replacement_does_not_fallback(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     async with await _init_store(tmp_path) as store:
         cert_row_id, old_cert_id = await _seed_ari_predecessor(store, now=now)
@@ -1689,7 +1689,7 @@ async def test_rejected_identifier_mentioning_replacement_does_not_fallback(
 async def test_rate_limit_subproblem_mentioning_replacement_does_not_fallback(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     async with await _init_store(tmp_path) as store:
         cert_row_id, old_cert_id = await _seed_ari_predecessor(store, now=now)
@@ -1742,7 +1742,7 @@ async def test_rate_limit_subproblem_mentioning_replacement_does_not_fallback(
 async def test_ari_replacement_prefers_higher_generation_over_random_id_on_tied_created_at(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     identifiers = ("example.com", "*.example.com")
     async with await _init_store(tmp_path) as store:
@@ -1864,7 +1864,7 @@ async def test_ari_replacement_prefers_higher_generation_over_random_id_on_tied_
 async def test_caa_preflight_uses_acme_account_url_when_expected_account_uri_omitted(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     async with await _init_store(tmp_path) as store:
         await _seed_instance(store, now=now, caa_check_enabled=True)
@@ -1900,7 +1900,7 @@ async def test_caa_preflight_uses_acme_account_url_when_expected_account_uri_omi
 async def test_cleanup_failure_retries_mid_order_and_post_issuance(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     async with await _init_store(tmp_path) as store:
         await _seed_instance(
@@ -1996,7 +1996,7 @@ async def test_cleanup_failure_retries_mid_order_and_post_issuance(
 async def test_restart_while_processing_cleans_persisted_dns_ref_on_valid_order(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     async with await _init_store(tmp_path) as store:
         await _seed_instance(store, now=now, identifiers=("example.com",))

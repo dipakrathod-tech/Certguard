@@ -45,7 +45,7 @@ def test_error_hierarchy() -> None:
     [
         b"",
         bytes(range(256)),
-        "cloudflare-api-token-✓-secret".encode("utf-8"),
+        "cloudflare-api-token-✓-secret".encode(),
     ],
 )
 def test_round_trip_and_envelope_format(plaintext: bytes) -> None:
@@ -364,7 +364,7 @@ def test_active_key_id_is_read_only() -> None:
     box = SecretBox({"k1": KEY_1}, active_key_id="k1")
 
     with pytest.raises(AttributeError):
-        setattr(box, "active_key_id", "k2")
+        setattr(box, "active_key_id", "k2")  # noqa: B010
 
 
 def test_repr_and_errors_do_not_leak_plaintext_or_key_material() -> None:

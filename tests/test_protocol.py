@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -90,7 +90,7 @@ def _sample_deployment_verified() -> DeploymentReported:
         outcome="verified",
         observed_revision="rev-0001.a",
         served_fingerprint_sha256=SAMPLE_SHA256,
-        cert_not_after=datetime(2027, 3, 1, 12, 0, tzinfo=timezone.utc),
+        cert_not_after=datetime(2027, 3, 1, 12, 0, tzinfo=UTC),
         logs="nginx reload ok",
     )
 

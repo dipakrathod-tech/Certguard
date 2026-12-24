@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Annotated, Any, Final, Literal, Self
 
 from pydantic import (
@@ -43,7 +43,7 @@ _CSR_PEM_PATTERN: Final[str] = r"-----BEGIN CERTIFICATE REQUEST-----"
 def _require_timezone_aware(value: datetime) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("datetime must include a timezone offset")
-    return value.astimezone(timezone.utc)
+    return value.astimezone(UTC)
 
 
 def _reject_non_standard_json_constant(token: str) -> Any:

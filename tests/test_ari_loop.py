@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import json
 import random
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -178,7 +177,7 @@ async def _seed_issued_cert(
 async def test_polls_due_cert_persists_fields_and_respects_next_check(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     window_start = now + timedelta(days=10)
     window_end = now + timedelta(days=12)
@@ -256,7 +255,7 @@ async def test_polls_due_cert_persists_fields_and_respects_next_check(
 async def test_triggers_renewal_once_idempotently_and_notifies_unlocked(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     window_start = now + timedelta(minutes=10)
     window_end = now + timedelta(minutes=20)
@@ -338,7 +337,7 @@ async def test_triggers_renewal_once_idempotently_and_notifies_unlocked(
 async def test_restart_recovery_inside_window_and_past_window_end(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
 
     # Case 1: inside window with empty cache (restarted AriLoop).
@@ -405,7 +404,7 @@ async def test_restart_recovery_inside_window_and_past_window_end(
 async def test_skips_superseded_older_certs_and_polls_only_latest(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     polled_urls: list[str] = []
 
@@ -460,7 +459,7 @@ async def test_skips_superseded_older_certs_and_polls_only_latest(
 
 
 async def test_ari_error_sets_backoff_and_logs_failure(tmp_path: Path) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     backoff = timedelta(minutes=45)
 
@@ -512,7 +511,7 @@ async def test_ari_error_sets_backoff_and_logs_failure(tmp_path: Path) -> None:
 async def test_prefers_higher_generation_over_random_id_when_created_at_ties(
     tmp_path: Path,
 ) -> None:
-    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
     clock = _MutableClock(now)
     polled_urls: list[str] = []
 

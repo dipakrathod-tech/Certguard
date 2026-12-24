@@ -6,7 +6,7 @@ import re
 import ssl
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from types import TracebackType
 from typing import Final, Self
@@ -60,7 +60,7 @@ def _require_utc(value: datetime, *, label: str, error_cls: type[Exception]) -> 
         or value.utcoffset() is None
     ):
         raise error_cls(f"{label} must be a timezone-aware datetime")
-    return value.astimezone(timezone.utc)
+    return value.astimezone(UTC)
 
 
 def _validate_cert_id(cert_id: str) -> str:
@@ -176,7 +176,7 @@ def parse_retry_after_at(header_value: str | None, *, now: datetime) -> datetime
             return default_retry
         if parsed.tzinfo is None or parsed.utcoffset() is None:
             return default_retry
-        candidate = parsed.astimezone(timezone.utc)
+        candidate = parsed.astimezone(UTC)
 
     return max(candidate, min_retry)
 
@@ -216,7 +216,7 @@ class AriClient:
             self._owns_client = True
 
         self._clock: Callable[[], datetime] = (
-            clock if clock is not None else lambda: datetime.now(timezone.utc)
+            clock if clock is not None else lambda: datetime.now(UTC)
         )
         self._rng = rng
         self._renewal_info_urls: dict[str, str] = {}
