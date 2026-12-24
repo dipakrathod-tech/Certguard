@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import ssl
-from collections.abc import AsyncIterator, MutableMapping
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 
@@ -29,7 +29,7 @@ from certguard.controller.loops.issuance import IssuanceLoop
 
 def _inject_tls_peer_cert(
     transport: asyncio.BaseTransport | None,
-    scope: MutableMapping[str, Any],
+    scope: Any,
 ) -> None:
     if transport is None:
         return
