@@ -127,7 +127,7 @@ class _OrderReservation:
 
 @dataclass(frozen=True, slots=True)
 class _CreateOrderBackoff:
-    attempts: int
+    exp_delay_seconds: float
     next_retry_at: datetime
 
 
@@ -755,14 +755,13 @@ class IssuanceLoop:
     ) -> None:
         assert reservation.bucket_id is not None
         prev = self._create_order_backoff.get(target.request_id)
-        attempts = (prev.attempts + 1) if prev is not None else 1
         exp_delay = (
-            min(
-                self._create_order_backoff_base_seconds * (2 ** (attempts - 1)),
+            self._create_order_backoff_base_seconds
+            if prev is None
+            else min(
+                prev.exp_delay_seconds * 2.0,
                 self._create_order_backoff_max_seconds,
             )
-            if self._create_order_backoff_base_seconds > 0
-            else 0.0
         )
         delay = (
             max(exp_delay, exc.retry_after_seconds)
@@ -809,7 +808,7 @@ class IssuanceLoop:
                 )
             )
         self._create_order_backoff[target.request_id] = _CreateOrderBackoff(
-            attempts=attempts,
+            exp_delay_seconds=exp_delay,
             next_retry_at=next_retry_at,
         )
 
