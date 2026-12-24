@@ -48,9 +48,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       } else if (body.detail !== undefined) {
         detail = JSON.stringify(body.detail)
       }
-    } catch {
-      // Keep HTTP status fallback when response body is not JSON.
-    }
+    } catch {}
     throw new ApiError(response.status, detail)
   }
   return (await response.json()) as T

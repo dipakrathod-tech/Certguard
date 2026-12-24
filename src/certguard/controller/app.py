@@ -322,19 +322,13 @@ async def _hydrate_persisted_solver(
     store: Store,
     secret_box: SecretBox,
 ) -> None:
-    from sqlalchemy.exc import OperationalError, ProgrammingError
-
     from certguard.controller.api.providers import CLOUDFLARE_TOKEN_CONTEXT
     from certguard.controller.crypto import SecretBoxError
     from certguard.controller.db.models import ControllerSettings
     from certguard.controller.dns.cloudflare import CloudflareDnsSolver
 
-    try:
-        async with store.read() as session:
-            row = await session.get(ControllerSettings, "default")
-    except (OperationalError, ProgrammingError):
-        # Tables may not exist yet in unit tests that run create_app without migrations.
-        return
+    async with store.read() as session:
+        row = await session.get(ControllerSettings, "default")
     if row is None or row.cloudflare_api_token_enc is None:
         return
     try:

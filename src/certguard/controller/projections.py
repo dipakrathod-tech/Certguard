@@ -122,7 +122,6 @@ class RateLimitSummaryProjection:
 
 
 AUDIT_EVENT_CLASSIFICATIONS: Final[dict[str, AuditEventClassification]] = {
-    # agents/sync.py (13)
     "csr_accepted": AuditEventClassification("agent", "accepted", None, False, "info"),
     "csr_ignored_stale_generation": AuditEventClassification(
         "fencing", "stale_csr", None, False, "stale"
@@ -160,15 +159,12 @@ AUDIT_EVENT_CLASSIFICATIONS: Final[dict[str, AuditEventClassification]] = {
     "deployment_report_rejected_invalid": AuditEventClassification(
         "deployment", "invalid_report", None, True, "error"
     ),
-    # agents/hub.py (2)
     "join_token_created": AuditEventClassification(
         "agent", "token_created", None, False, "info"
     ),
     "agent_revoked": AuditEventClassification("agent", "revoked", None, True, "warn"),
-    # api/agents.py (2)
     "agent_enrolled": AuditEventClassification("agent", "enrolled", None, False, "ok"),
     "agent_reenrolled": AuditEventClassification("agent", "reenrolled", None, False, "info"),
-    # loops/issuance.py (11)
     "caa_preflight_checked": AuditEventClassification(
         "acme", "caa_checked", None, False, "neutral"
     ),
@@ -194,13 +190,11 @@ AUDIT_EVENT_CLASSIFICATIONS: Final[dict[str, AuditEventClassification]] = {
     "reconciliation_failed": AuditEventClassification(
         "acme", "reconcile_failed", None, True, "error"
     ),
-    # loops/ari.py (3)
     "ari_poll_succeeded": AuditEventClassification("acme", "ari_polled", None, False, "neutral"),
     "ari_poll_failed": AuditEventClassification("acme", "ari_failed", None, True, "warn"),
     "ari_renewal_triggered": AuditEventClassification(
         "acme", "renewal_triggered", None, False, "info"
     ),
-    # Dashboard API mutations (8)
     "policy_created": AuditEventClassification("config", "policy_created", None, False, "info"),
     "policy_updated": AuditEventClassification("config", "policy_updated", None, False, "info"),
     "instance_created": AuditEventClassification(
