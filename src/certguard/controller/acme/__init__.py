@@ -3,6 +3,7 @@ from __future__ import annotations
 from certguard.controller.acme.provider import (
     ACMEProvider,
     AcmeAccount,
+    AcmeAlreadyReplacedError,
     AcmeAuthorizationStatus,
     AcmeBadNonceError,
     AcmeChallenge,
@@ -16,6 +17,7 @@ from certguard.controller.acme.provider import (
     AcmeOrderStatus,
     AcmeProtocolError,
     AcmeRateLimitError,
+    AcmeSubproblem,
     AcmeTransportError,
     AcmeUnauthorizedError,
     generate_account_key_pem,
@@ -27,6 +29,7 @@ from certguard.controller.acme.rfc8555 import Rfc8555Client
 __all__ = [
     "ACMEProvider",
     "AcmeAccount",
+    "AcmeAlreadyReplacedError",
     "AcmeAuthorizationStatus",
     "AcmeBadNonceError",
     "AcmeChallenge",
@@ -40,6 +43,7 @@ __all__ = [
     "AcmeOrderStatus",
     "AcmeProtocolError",
     "AcmeRateLimitError",
+    "AcmeSubproblem",
     "AcmeTransportError",
     "AcmeUnauthorizedError",
     "Rfc8555Client",
