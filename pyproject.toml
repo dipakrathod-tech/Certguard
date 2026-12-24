@@ -6,8 +6,25 @@ readme = "README.md"
 authors = [
     { name = "Dipak Rathod", email = "dipakrathod.tech@gmail.com" }
 ]
-requires-python = ">=3.15"
-dependencies = []
+requires-python = ">=3.12"
+dependencies = [
+    "aiosqlite>=0.20",
+    "alembic>=1.14",
+    "cryptography>=44.0",
+    "pydantic>=2.10",
+    "sqlalchemy[asyncio]>=2.0.36,<2.1",
+]
+
+[dependency-groups]
+dev = [
+    "jsonschema>=4.23",
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
 
 [project.scripts]
 certguard = "certguard:main"
