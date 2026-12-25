@@ -46,6 +46,18 @@ async def test_spa_static_serving_api_404_and_traversal_guard(tmp_path: Path) ->
             assert missing_api.status_code == 404
             assert missing_api.json() == {"detail": "not found"}
 
+            double_slash_api = await client.get("//api/does-not-exist")
+            assert double_slash_api.status_code == 404
+            assert double_slash_api.json() == {"detail": "not found"}
+
+            upper_api = await client.get("/API/does-not-exist")
+            assert upper_api.status_code == 404
+            assert upper_api.json() == {"detail": "not found"}
+
+            api_prefix_route = await client.get("/api-docs")
+            assert api_prefix_route.status_code == 200
+            assert "certguard-spa" in api_prefix_route.text
+
             spa_root = await client.get("/")
             assert spa_root.status_code == 200
             assert "certguard-spa" in spa_root.text

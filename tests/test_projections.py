@@ -218,6 +218,35 @@ def test_derive_lifecycle_steps_rolled_back_and_rejected() -> None:
         "pending",
     ]
 
+    retried = derive_lifecycle_steps(
+        desired_generation=2,
+        csr_created_at=t0,
+        order_status="valid",
+        challenge_statuses=("valid",),
+        issued_at=t0 + timedelta(seconds=20),
+        issuance_status="issued",
+        deployment=derive_deployment_outcome(
+            [
+                AuditEventLike(
+                    event_type="deployment_rolled_back",
+                    created_at=t0 + timedelta(seconds=35),
+                    detail_json={"generation": 2, "logs": "tls probe timeout"},
+                )
+            ]
+        ),
+        last_error="tls probe timeout",
+        deployment_epoch=2,
+        last_attempted_epoch=1,
+    )
+    assert [step.state for step in retried] == [
+        "done",
+        "done",
+        "done",
+        "active",
+        "pending",
+        "pending",
+    ]
+
 
 def test_summarize_rate_limit_bucket_excludes_ari_exempt() -> None:
     now = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
