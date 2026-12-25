@@ -119,6 +119,14 @@ class Agent(Base):
         nullable=False,
         unique=True,
     )
+    previous_mtls_fingerprint: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+    )
+    previous_mtls_expires_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(),
+        nullable=True,
+    )
     cert_not_after: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(
