@@ -9,7 +9,7 @@ Phase 1 steps 1 and 2 are complete on `main`. The controller HTTP API, `certguar
 | Area | Status | Location |
 | :--- | :--- | :--- |
 | Protocol contracts and JSON Schema export | Implemented | `src/certguard/protocol/` |
-| ORM models, SQLite WAL `Store`, and Alembic migrations (`0001` through `0003`) | Implemented | `src/certguard/controller/db/` |
+| ORM models, SQLite WAL `Store`, and Alembic migrations (`0001` through `0004`) | Implemented | `src/certguard/controller/db/` |
 | `SecretBox` AEAD encryption and `AgentCA` mTLS helpers | Implemented | `src/certguard/controller/crypto.py` |
 | `ACMEProvider`, `Rfc8555Client`, `AriClient`, and `RateLimitGate` | Implemented | `src/certguard/controller/acme/` |
 | `ChallengeSolver`, `CloudflareDnsSolver`, and CAA preflight | Implemented | `src/certguard/controller/dns/` |

@@ -334,6 +334,39 @@ def test_migration_0002_preserves_existing_rows_and_roundtrips(tmp_path: Path) -
         assert cert_row == (None, None)
 
 
+def test_migration_0004_adds_previous_mtls_fingerprint_and_roundtrips(tmp_path: Path) -> None:
+    db_path = tmp_path / "upgrade_0004.db"
+    cfg = _alembic_config(db_path)
+    command.upgrade(cfg, "0003_challenge_dns_record_ref")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO agents (
+                id, hostname, mtls_fingerprint, cert_not_after,
+                supported_adapters, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "agent-1",
+                "agent-1.example.internal",
+                "a" * 64,
+                "2027-03-24 18:00:00+00:00",
+                '["nginx"]',
+                "2026-12-24 18:00:00+00:00",
+            ),
+        )
+        conn.commit()
+    command.upgrade(cfg, "head")
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT mtls_fingerprint, previous_mtls_fingerprint, previous_mtls_expires_at "
+            "FROM agents WHERE id = 'agent-1'"
+        ).fetchone()
+        assert row == ("a" * 64, None, None)
+    command.downgrade(cfg, "0003_challenge_dns_record_ref")
+    command.upgrade(cfg, "head")
+
+
 def test_migration_0003_preserves_existing_rows_and_roundtrips(tmp_path: Path) -> None:
     db_path = tmp_path / "upgrade_0003.db"
     cfg = _alembic_config(db_path)
