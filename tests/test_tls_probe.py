@@ -291,3 +291,34 @@ def test_importing_tls_probe_does_not_load_controller_dependencies() -> None:
         check=False,
     )
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_tls_probe_ipv6_brackets_and_unspecified_addresses() -> None:
+    import ipaddress
+
+    from certguard.agent.tls_probe import cert_matches_hostname, map_probe_connect_host
+
+    assert map_probe_connect_host("::") == "::1"
+    assert map_probe_connect_host("::0") == "::1"
+    assert map_probe_connect_host("0:0:0:0:0:0:0:0") == "::1"
+    assert map_probe_connect_host("[::]") == "::1"
+
+    ca_key, ca_cert, _ = _generate_ca()
+    now = datetime.now(UTC).replace(microsecond=0)
+    key = ec.generate_private_key(ec.SECP256R1())
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "::1")]))
+        .issuer_name(ca_cert.subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=7))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("::1"))]),
+            critical=False,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    assert cert_matches_hostname(cert, "::1") is True
+    assert cert_matches_hostname(cert, "[::1]") is True

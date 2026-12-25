@@ -88,9 +88,26 @@ class NginxAdapter:
                 proc.communicate(),
                 timeout=self._timeout_seconds,
             )
+        except asyncio.CancelledError:
+            await _terminate_process_group(proc)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except (TimeoutError, OSError):
+                pass
+            raise
         except TimeoutError:
             await _terminate_process_group(proc)
-            stdout_bytes, stderr_bytes = await proc.communicate()
+            stdout_bytes = b""
+            stderr_bytes = b""
+            try:
+                stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                    proc.communicate(),
+                    timeout=2.0,
+                )
+            except TimeoutError:
+                transport = getattr(proc, "_transport", None)
+                if transport is not None:
+                    transport.close()
             stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
             timeout_note = f"command timed out after {self._timeout_seconds:g}s"
             combined_err = f"{stderr_text}\n{timeout_note}".strip()
