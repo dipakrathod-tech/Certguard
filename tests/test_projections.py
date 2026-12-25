@@ -9,6 +9,7 @@ from certguard.controller.projections import (
     AuditEventLike,
     RateLimitEntryLike,
     classify_audit_event,
+    derive_delegated_cname_target,
     derive_deployment_outcome,
     derive_issuance_status,
     derive_lifecycle_steps,
@@ -307,3 +308,73 @@ def test_mask_webhook_url_and_summary() -> None:
     )
     assert mask_webhook_url("https://hooks.example.com/") == "https://hooks.example.com"
     assert "deployment_epoch to 4" in summarize_audit_event("deploy_retried", {"deployment_epoch": 4})
+
+
+def test_round4_projections_reconciliation_failed_tiebreak_legacy_gen_and_long_cname() -> None:
+    t0 = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+
+    assert (
+        derive_issuance_status(
+            has_issued_for_request=False,
+            has_any_issued_cert=False,
+            order_status="pending",
+            challenge_statuses=("pending",),
+            latest_request_event_type="reconciliation_failed",
+        )
+        == "failed"
+    )
+    failed_dns_steps = derive_lifecycle_steps(
+        desired_generation=1,
+        csr_created_at=t0,
+        order_status="pending",
+        challenge_statuses=("pending",),
+        issued_at=None,
+        issuance_status="failed",
+        deployment=derive_deployment_outcome([]),
+        last_error="403 Invalid token",
+    )
+    assert failed_dns_steps[1].state == "failed"
+
+    same_ts_outcome = derive_deployment_outcome(
+        [
+            AuditEventLike(
+                event_type="deployment_rolled_back",
+                created_at=t0,
+                detail_json={"deployment_epoch": 1, "generation": 1},
+            ),
+            AuditEventLike(
+                event_type="deployment_verified",
+                created_at=t0,
+                detail_json={"deployment_epoch": 2, "generation": 1},
+            ),
+        ]
+    )
+    assert same_ts_outcome.outcome == "verified"
+
+    legacy_steps = derive_lifecycle_steps(
+        desired_generation=2,
+        csr_created_at=None,
+        order_status=None,
+        challenge_statuses=(),
+        issued_at=None,
+        issuance_status="awaiting_csr",
+        deployment=derive_deployment_outcome(
+            [
+                AuditEventLike(
+                    event_type="deployment_verified",
+                    created_at=t0,
+                    detail_json={"deployment_epoch": 1},
+                )
+            ]
+        ),
+        last_error=None,
+    )
+    assert [step.state for step in legacy_steps[3:]] == ["pending", "pending", "pending"]
+
+    long_domain = "payments-gateway-staging.us-east-1.internal-services.example.com"
+    derived = derive_delegated_cname_target(
+        long_domain,
+        [{"source_suffix": "example.com", "target_zone": "acme-verify.net"}],
+    )
+    assert derived == f"{long_domain}.acme-verify.net"
+    assert all(len(label) <= 63 for label in derived.split("."))

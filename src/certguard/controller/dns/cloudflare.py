@@ -356,6 +356,8 @@ class CloudflareDnsSolver(ChallengeSolver):
             dns.exception.Timeout,
         ):
             return []
+        except dns.exception.DNSException as exc:
+            raise DnsApiError(f"DNS TXT lookup failed for {norm_name!r}: {exc}") from exc
 
         values: list[str] = []
         for rdata in answer:
