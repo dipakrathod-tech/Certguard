@@ -8,15 +8,15 @@ This document explains why Certguard uses each architectural pattern. For schema
 
 Teams that run TLS on multiple Linux servers hit four recurring failures. DNS API keys sit on every target server, so one compromised server exposes the production DNS zone. Expired certificates cause outages when renewals stop silently. Broken proxy reloads drop traffic or keep an old certificate active. Controllers mark a certificate complete after issuance even when no target server loads it.
 
-Existing tools leave at least one gap in that chain. The table records the initial comparison from the project draft. Verify the competitor rows against each project's current documentation before public release.
+Existing tools leave at least one gap in that chain. The table compares current documented behavior across each project.
 
 | Approach or tool | Location of DNS API keys | Location of server private keys | Delivery method | Live reload check and rollback |
 | :--- | :--- | :--- | :--- | :--- |
-| Certbot and `acme.sh` | Every target server | Each target server | Local issuance | Basic local plugin |
-| Certimate | Central server | Central server | Central push over SSH or cloud API | Partial, depends on target |
-| Cert Warden | Central server | Central server | Pull with an API key | No, requires custom scripts |
-| CertMate | Central server | Central server | Deploy hooks and webhooks | Yes, deployment probes |
-| Certguard | Controller only, limited to a delegated zone | Target server only, through a CSR flow | Outbound agent WebSocket with mTLS | Yes, atomic swap, live TLS check, and rollback |
+| [Certbot](https://eff-certbot.readthedocs.io/en/stable/using.html) and [`acme.sh`](https://github.com/acmesh-official/acme.sh) | Each host running the client, unless paired with `acme-dns` | Each target server | Local issuance with `--deploy-hook` or `--install-cert --reloadcmd`. `acme.sh` also ships remote deploy hooks such as `ssh`. | No built-in live TLS handshake probe with automatic previous-revision symlink rollback. Hooks handle `nginx -t` and reload errors. |
+| [Certimate](https://github.com/certimate-go/certimate) | Central credential store (70+ DNS providers) | Central server | Central push over SSH and SFTP or cloud and platform APIs | Runs post-deploy commands and workflow checks without a target-side live TLS handshake probe and automatic symlink rollback. |
+| [Cert Warden](https://www.certwarden.com/) ([source](https://github.com/gregtwallace/certwarden)) | Central server | Central server, downloaded with a scoped `X-API-Key` | Pull over REST API through Cert Warden Client or companion tools such as `certwarden-deploy` | Runs post-processing actions after pull without a built-in live TLS handshake probe and rollback in the core server. |
+| [CertMate](https://github.com/fabriziosalmi/certmate) | Central server | Central server or vault backends by default. Optional CSR-only mode keeps keys on external devices. | Deploy hooks and webhooks. CSR-only mode skips shipping keys. | Includes live TLS **Deployment Probes** and publishing safeguards against partial key and certificate writes, without a target-side agent performing automatic proxy symlink rollback. |
+| Certguard | Controller only, scoped to a delegated zone | Target server only, through a CSR flow | Outbound agent WebSocket with mTLS | Atomic symlink swap, live TLS handshake probe, and automatic rollback to `previous_revision`. |
 
 Certguard focuses on public WebPKI certificates issued by a certificate authority (CA) through ACME. The platform also runs two smaller internal systems. An internal agent CA issues mTLS client certificates to agents. A deployment loop converges target servers toward desired certificate state across unreliable networks.
 
@@ -63,7 +63,7 @@ That rule clashes with per-server private keys. If 6 target servers generate uni
 
 Let's Encrypt turned off its OCSP service on August 6, 2025, and moved revocation to CRLs. See [OCSP Service Has Reached End of Life](https://letsencrypt.org/2025/08/06/ocsp-service-has-reached-end-of-life). Certguard skips OCSP Must-Staple toggles and OCSP health checks.
 
-Certguard implements `Rfc8555Client` in `src/certguard/controller/acme/rfc8555.py` directly behind `ACMEProvider` using `httpx` and `cryptography`. Full Pebble integration tests are deferred to `feat/phase1-agent`.
+Certguard implements `Rfc8555Client` in `src/certguard/controller/acme/rfc8555.py` directly behind `ACMEProvider` using `httpx` and `cryptography`. Pebble integration tests live in `tests/e2e/test_pebble_e2e.py` and run with `CERTGUARD_PEBBLE_E2E=1 .venv/bin/pytest -v -m pebble`.
 
 ## Why DNS validation uses CNAME delegation
 

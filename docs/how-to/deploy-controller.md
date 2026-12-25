@@ -46,6 +46,18 @@ You should see migrations complete through revision `0005_dashboard_settings_and
 
 Mount the TLS certificate and key read-only and pass `CERTGUARD_MASTER_KEY` and `CERTGUARD_PUBLIC_URL`.
 
+| Environment variable | Required | Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `CERTGUARD_MASTER_KEY` | Yes | None | 32-byte base64url key read by `SecretBox.from_env()` |
+| `CERTGUARD_TLS_CERT_PATH` | Yes | None | Path to the controller TLS certificate inside the container |
+| `CERTGUARD_TLS_KEY_PATH` | Yes | None | Path to the controller TLS private key inside the container |
+| `CERTGUARD_PUBLIC_URL` | No | None | External HTTPS URL embedded in enrollment commands |
+| `CERTGUARD_CA_DOMAIN` | No | `letsencrypt.org` | CA domain checked during CAA preflight |
+| `DATABASE_URL` | No | `sqlite+aiosqlite:////data/app.db` | Async SQLAlchemy database URL |
+| `CERTGUARD_WEB_DIST_DIR` | No | None in code, `/app/web/dist` in `Dockerfile` | Directory containing the built React `dist/` bundle, read by `ControllerConfig.from_env()` in `src/certguard/controller/config.py` |
+
+Outside Docker, `CERTGUARD_WEB_DIST_DIR` is optional. If you leave it unset or point it at a directory without `index.html`, FastAPI serves only the HTTP and WebSocket API routes.
+
 ```sh
 docker run -d \
   --name certguard \

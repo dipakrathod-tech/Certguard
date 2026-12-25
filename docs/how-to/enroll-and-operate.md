@@ -62,8 +62,8 @@ Note that in `v0.1.0`, the `certguard controller` CLI command constructs `create
 
 ## Tagging `v0.1.0`
 
-1. Confirm `.venv/bin/ruff check src tests scripts`, `.venv/bin/mypy src tests scripts`, and `.venv/bin/pytest` all pass on `main` after merging `feat/phase1-web`.
-2. Confirm `pnpm --dir web exec tsc -b && pnpm --dir web build` passes and `scripts/export_openapi.py --check` and `scripts/gen_ts_types.py --check` exit `0`.
+1. Confirm `.venv/bin/ruff check src tests scripts`, `.venv/bin/mypy src tests scripts`, and `.venv/bin/pytest -m "not pebble"` all pass on `main`.
+2. Confirm `pnpm --dir web run typecheck && pnpm --dir web run build` passes and `.venv/bin/python scripts/export_openapi.py --check`, `.venv/bin/python scripts/gen_ts_types.py --check`, and `.venv/bin/python scripts/check_docs.py` exit `0`.
 3. Confirm `docker build -t certguard:0.1.0 .` builds cleanly and runs as UID `certguard`.
 4. Confirm `tests/e2e/test_pebble_e2e.py` passes against Docker Pebble.
 5. Tag `v0.1.0` on the merged `main` commit and push the tag when ready.

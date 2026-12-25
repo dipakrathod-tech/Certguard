@@ -4,18 +4,26 @@ This reference defines the components, module boundaries, data model, protocol m
 
 ## Repository state and git workflow
 
-The repository contains the Python package scaffold, lockfile, and design documentation. Branch `main` holds the clean initial commit `c04c746`. Never commit feature work directly to `main`. Create a new branch from `main` for each implementation phase.
+All four Phase 1 workstreams are implemented and merged on `main`, ready for `v0.1.0` tagging. Never commit feature work directly to `main`. Create a new branch from `main` for each change.
 
-| Path or state | Value at `main` commit `c04c746` |
+| Path or state | Current state on `main` |
 | :--- | :--- |
-| `pyproject.toml` | Package `certguard` `0.1.0`, `requires-python = ">=3.15"`, `dependencies = []` (lowered to `>=3.12` on `feat/phase1-scaffold`) |
+| `pyproject.toml` | Package `certguard` `0.1.0`, `requires-python = ">=3.12"`, runtime and dev dependencies, `pebble` pytest marker, and `certguard` console script |
 | `uv.lock` | Lockfile for `certguard` `0.1.0` |
-| `src/certguard/__init__.py` | Stub `main()` that prints `"Hello from certguard!"` |
-| `README.md` | Empty file |
+| `src/certguard/__init__.py` | `argparse` CLI dispatching `certguard controller` and `certguard agent` (`enroll`, `run`) |
+| `src/certguard/protocol/` | Pure protocol dataclasses and error codes with JSON Schema export tests |
+| `src/certguard/controller/` | FastAPI app, `ControllerConfig`, `SecretBox`, `AgentCA`, SQLAlchemy models, SQLite WAL `Store`, Alembic migrations `0001` through `0005`, `Rfc8555Client`, `AriClient`, `RateLimitGate`, `CloudflareDnsSolver`, CAA preflight, `IssuanceLoop`, `AriLoop`, `AgentHub`, `sync.py`, API routers, projections, and webhook notifier |
+| `src/certguard/agent/` | `AgentRunner`, TLS-pinned enrollment, atomic `state.json`, `tls_probe.py`, and `NginxAdapter` |
+| `web/` | Five-view React, TypeScript, Tailwind CSS, and shadcn/ui dashboard with generated `web/src/lib/schema.d.ts` |
+| `scripts/` | `export_openapi.py`, `gen_ts_types.py`, and `check_docs.py` |
+| `tests/` | Unit tests and Pebble end-to-end tests in `tests/e2e/test_pebble_e2e.py` |
+| `Dockerfile` and `.dockerignore` | Four-stage container image (`uv`, `web-builder`, `builder`, `runtime`) setting `CERTGUARD_WEB_DIST_DIR=/app/web/dist` |
+| `README.md` | Project overview, Mermaid architecture diagram, quick start, known limits in `v0.1.0`, and documentation links |
+| `docs/how-to/` | Operator guides (`deploy-controller.md` and `enroll-and-operate.md`) |
 | `docs/explanation/architecture.md` | Architecture explanation document |
 | `docs/reference/specification.md` | Technical specification document |
 
-Verify repository layout with `find src docs -maxdepth 3` and branch history with `git log --oneline --decorate --all`.
+Verify repository layout with `find src docs scripts -maxdepth 3` and branch history with `git log --oneline --decorate --all`.
 
 ## Runtime stack and storage
 
@@ -207,10 +215,10 @@ The MVP dashboard uses the locked **Restrained Technical Neobrutalism** style wi
 
 ### Phase 1, MVP (6 to 8 weeks)
 
-1. `feat/phase1-scaffold`. Lower `requires-python` to `>=3.12` in `pyproject.toml`, verify Python 3.12 and 3.13 wheels, build `certguard.protocol`, `certguard.controller.db`, `SecretBox`, `AgentCA`, the multi-stage Dockerfile, and JSON Schema export tests.
-2. `feat/phase1-acme-dns`. Implement `Rfc8555Client` (`rfc8555.py`) behind `ACMEProvider` on `httpx` and `cryptography`. Add `AriClient`, `RateLimitGate`, CAA preflight, the Cloudflare additive TXT solver, `IssuanceLoop`, and `AriLoop`. Full Pebble integration tests are deferred to `feat/phase1-agent`.
-3. `feat/phase1-agent`. Build `certguard.agent` (`enroll` with TLS pinning, `reenroll`, atomic `state.json`, `pending/gen-<generation>/` isolation, symlink swap, `NginxAdapter`, `probe_tls`, and rollback) and `AgentHub` with `sync.py`. Test end to end with Pebble for disconnects, stale epochs, aborted rekeys, failed reloads, and restart recovery.
-4. `feat/phase1-web`. Build the five dashboard views served from `dist/`, write operator documentation, and tag `v0.1.0` after merging to `main`.
+1. `feat/phase1-scaffold` (merged). Lowered `requires-python` to `>=3.12` in `pyproject.toml`, verified Python 3.12 and 3.13 wheels, and built `certguard.protocol`, `certguard.controller.db`, `SecretBox`, `AgentCA`, the multi-stage Dockerfile, and JSON Schema export tests.
+2. `feat/phase1-acme-dns` (merged). Implemented `Rfc8555Client` (`rfc8555.py`) behind `ACMEProvider` on `httpx` and `cryptography`. Added `AriClient`, `RateLimitGate`, CAA preflight, the Cloudflare additive TXT solver, `IssuanceLoop`, and `AriLoop`. Pebble integration tests live in `tests/e2e/test_pebble_e2e.py`.
+3. `feat/phase1-agent` (merged). Built `certguard.agent` (`enroll` with TLS pinning, `reenroll`, atomic `state.json`, `pending/gen-<generation>/` isolation, symlink swap, `NginxAdapter`, `probe_tls`, and rollback) and `AgentHub` with `sync.py`. Tested end to end with Pebble for disconnects, stale epochs, aborted rekeys, failed reloads, and restart recovery.
+4. `feat/phase1-web` (merged). Built the five dashboard views served from `dist/`, the four-stage `Dockerfile`, and operator documentation. All Phase 1 branches are merged on `main`, ready for `v0.1.0` tagging.
 
 ### Phase 2, post-MVP
 
