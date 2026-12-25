@@ -24,6 +24,7 @@ from certguard.controller.db.models import (
     utc_now,
 )
 from certguard.controller.db.store import Store
+from certguard.controller.notify import FailureAlertCallback
 
 _AUDIT_ACTOR = "controller:ari_loop"
 
@@ -100,6 +101,7 @@ class AriLoop:
         clock: Callable[[], datetime] | None = None,
         rng: random.Random | None = None,
         on_state_change: Callable[[str], Awaitable[None]] | None = None,
+        on_failure: FailureAlertCallback | None = None,
     ) -> None:
         if not directory_url or not directory_url.strip():
             raise ValueError("directory_url must not be empty")
@@ -116,6 +118,7 @@ class AriLoop:
         self._clock: Callable[[], datetime] = clock if clock is not None else utc_now
         self._rng = rng
         self._on_state_change = on_state_change
+        self._on_failure = on_failure
         self._wake_event = asyncio.Event()
         self._selected_times: dict[tuple[str, datetime, datetime], datetime] = {}
 
@@ -185,6 +188,17 @@ class AriLoop:
                             },
                             created_at=now,
                         )
+                    )
+                if self._on_failure is not None:
+                    await self._on_failure(
+                        "ari_poll_failed",
+                        f"ARI poll failed for {snap.cert_id}: {exc}",
+                        {
+                            "instance_id": snap.instance_id,
+                            "cert_id": snap.cert_id,
+                            "error": str(exc),
+                            "next_check_at": next_check.isoformat(),
+                        },
                     )
                 failed += 1
                 updated_snapshots.append(

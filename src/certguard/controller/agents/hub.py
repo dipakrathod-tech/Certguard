@@ -20,6 +20,7 @@ from certguard.controller.agents.sync import (
 )
 from certguard.controller.db.models import Agent, AgentJoinToken, AuditLog, utc_now
 from certguard.controller.db.store import Store
+from certguard.controller.notify import FailureAlertCallback
 from certguard.protocol.errors import ProtocolError
 from certguard.protocol.messages import (
     CsrSubmitted,
@@ -92,6 +93,7 @@ class AgentHub:
         store: Store,
         *,
         on_csr_accepted: Callable[[], Awaitable[None]] | None = None,
+        on_failure: FailureAlertCallback | None = None,
         revocation_sweep_seconds: float = 5.0,
         heartbeat_persist_seconds: float = 30.0,
         max_message_bytes: int = 1_048_576,
@@ -100,6 +102,7 @@ class AgentHub:
     ) -> None:
         self._store = store
         self._on_csr_accepted = on_csr_accepted
+        self._on_failure = on_failure
         self._revocation_sweep_seconds = revocation_sweep_seconds
         self._heartbeat_persist_seconds = heartbeat_persist_seconds
         self._max_message_bytes = max_message_bytes
@@ -337,6 +340,7 @@ class AgentHub:
                         self._store,
                         agent_id,
                         message,
+                        on_failure=self._on_failure,
                         now=self._now(),
                     )
         except WebSocketDisconnect:
