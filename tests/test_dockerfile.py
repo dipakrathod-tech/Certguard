@@ -25,6 +25,7 @@ EXPECTED_TABLES = {
     "issued_certs",
     "rate_limit_buckets",
     "audit_logs",
+    "controller_settings",
 }
 
 
