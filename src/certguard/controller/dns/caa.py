@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -17,6 +18,7 @@ import dns.rdatatype
 _KNOWN_TAGS = frozenset({"issue", "issuewild", "iodef"})
 _CRITICAL_FLAG = 0x80
 _MAX_CNAME_HOPS = 8
+_DNS_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
 
 class CaaLookupError(Exception):
@@ -86,7 +88,7 @@ def _validate_dns_labels(domain: str, *, field_name: str) -> None:
     ):
         raise CaaInvalidInputError(f"{field_name} must be a non-empty DNS name")
     labels = domain.split(".")
-    if any(not label or len(label) > 63 for label in labels):
+    if any(not label or len(label) > 63 or not _DNS_LABEL_RE.fullmatch(label) for label in labels):
         raise CaaInvalidInputError(f"{field_name} contains an invalid DNS label")
     try:
         dns.name.from_text(domain)
