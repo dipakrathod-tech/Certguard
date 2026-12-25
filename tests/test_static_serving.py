@@ -46,6 +46,17 @@ async def test_spa_static_serving_api_404_and_traversal_guard(tmp_path: Path) ->
             assert missing_api.status_code == 404
             assert missing_api.json() == {"detail": "not found"}
 
+            for method in ("POST", "PUT", "PATCH", "DELETE", "HEAD"):
+                resp = await client.request(method, "/api/does-not-exist")
+                assert resp.status_code == 404, f"{method} /api/does-not-exist -> {resp.status_code}"
+
+            for backslash_path in ("/api\\does-not-exist", "/api%5cdoes-not-exist"):
+                resp = await client.get(backslash_path)
+                assert resp.status_code == 404, f"GET {backslash_path!r} -> {resp.status_code}: {resp.text!r}"
+
+            nul_resp = await client.get("/foo%00bar")
+            assert nul_resp.status_code == 404
+
             double_slash_api = await client.get(
                 httpx.URL(scheme="https", host="test", path="//api/does-not-exist")
             )
