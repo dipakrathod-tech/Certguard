@@ -2300,3 +2300,58 @@ async def test_persisted_rate_limit_override_honors_retry_after_backoff(tmp_path
         assert len(call_times) == 1
 
 
+async def test_dns_cleanup_failed_emits_on_failure_callback(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    clock = _MutableClock(now)
+    failures: list[str] = []
+
+    async def _on_failure(event_type: str, _summary: str, _detail: dict[str, object]) -> None:
+        failures.append(event_type)
+
+    async with await _init_store(tmp_path) as store:
+        await _seed_instance(store, now=now, identifiers=("cleanup.example.com",))
+        async with store.write() as session:
+            session.add(
+                Order(
+                    id="ord-c",
+                    request_id="req-1",
+                    order_url="https://acme.test/order/c",
+                    status="invalid",
+                    created_at=now,
+                )
+            )
+            await session.flush()
+            session.add(
+                Challenge(
+                    id="ch-c",
+                    order_id="ord-c",
+                    identifier="cleanup.example.com",
+                    challenge_type="dns-01",
+                    token="tok-c",
+                    dns_record_name="verify.example.net",
+                    dns_record_value="txt-val",
+                    dns_zone_id="z1",
+                    dns_record_id="r1",
+                    status="invalid",
+                    created_at=now,
+                )
+            )
+
+        class _FailingCleanupSolver(_FakeSolver):
+            async def cleanup(self, ref: DnsRecordRef) -> None:
+                raise DnsApiError("cloudflare 500")
+
+        acme = _FakeAcme(store, clock)
+        solver = _FailingCleanupSolver(store, propagate=True)
+        loop = IssuanceLoop(
+            store,
+            acme,
+            solver,
+            caa_resolver=_allow_caa,
+            clock=clock,
+            on_failure=_on_failure,
+        )
+        await loop.run_once()
+        assert "dns_cleanup_failed" in failures
+
+

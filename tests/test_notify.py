@@ -21,6 +21,11 @@ def test_validate_webhook_url_rejects_invalid_schemes_and_whitespace() -> None:
         "https://user:pass@/hook",
         "http://user:pass@",
         "https://hooks.example.com:99999/hook",
+        "https://example.com/a\x7fb",
+        "https://example.com:0/hook",
+        "https://example.com:/hook",
+        "https://a\\b/hook",
+        "https://evil.com\\@ntfy.sh/secret",
     ):
         with pytest.raises(ValueError):
             validate_webhook_url(bad)
