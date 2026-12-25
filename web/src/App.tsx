@@ -14,6 +14,7 @@ import { CertificateDetailDrawer } from "@/components/CertificateDetailDrawer"
 import { CertificatesView } from "@/components/CertificatesView"
 import { NewCertificateDialog } from "@/components/NewCertificateDialog"
 import { OverviewView } from "@/components/OverviewView"
+import { ProvidersView } from "@/components/ProvidersView"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { ApiError, api } from "@/lib/api"
 import { type ViewId, useRoute } from "@/lib/router"
@@ -22,6 +23,7 @@ import type {
   CertificateDetailDto,
   CertificateListResponse,
   OverviewResponse,
+  ProviderSettingsDto,
 } from "@/lib/schema"
 import { cn } from "@/lib/utils"
 
@@ -51,6 +53,7 @@ export function App() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null)
   const [certs, setCerts] = useState<CertificateListResponse | null>(null)
   const [agentsData, setAgentsData] = useState<AgentListResponse | null>(null)
+  const [providersData, setProvidersData] = useState<ProviderSettingsDto | null>(null)
   const [detail, setDetail] = useState<CertificateDetailDto | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [busyAction, setBusyAction] = useState<string | null>(null)
@@ -100,6 +103,8 @@ export function App() {
         setCerts(await api.listCertificates())
       } else if (view === "agents") {
         setAgentsData(await api.listAgents())
+      } else if (view === "dns") {
+        setProvidersData(await api.getProviders())
       }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : "Failed to load data")
@@ -311,6 +316,20 @@ export function App() {
             ) : (
               <div className="text-xs text-[var(--muted-foreground)]">
                 Loading agents.
+              </div>
+            )
+          ) : view === "dns" ? (
+            providersData ? (
+              <ProvidersView
+                data={providersData}
+                onUpdated={(next, msg) => {
+                  setProvidersData(next)
+                  setNotice(msg)
+                }}
+              />
+            ) : (
+              <div className="text-xs text-[var(--muted-foreground)]">
+                Loading providers.
               </div>
             )
           ) : (
