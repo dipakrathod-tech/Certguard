@@ -2,11 +2,11 @@
 
 ## Supported versions
 
-Certguard is pre-release software with no tagged releases yet.
+Maintainers provide security fixes on a best-effort basis for the `0.1.0` release line and `main`.
 
 | Version | Security support |
 | :--- | :--- |
-| `main` (upcoming `0.1.0`) | Best-effort fixes on `main` |
+| `0.1.0` / `main` | Best-effort fixes on `main` |
 
 ## Report a vulnerability
 
@@ -30,8 +30,8 @@ Maintainers support this project on a best-effort basis. There is no guaranteed 
 
 Deploy Certguard within these boundaries:
 
-- **No built-in dashboard authentication.** The controller dashboard API has no operator login or role-based access control in `v0.1.0`. Bind `CERTGUARD_HOST` or the published Docker port to `127.0.0.1`, or use an authenticated reverse proxy. Do not expose dashboard routes to the public internet.
-- **Separate master key storage.** `SecretBox` encrypts Cloudflare API tokens, failure webhook URLs, and the agent CA private key envelope with `CERTGUARD_MASTER_KEY`. Store `CERTGUARD_MASTER_KEY` separately from `/data/app.db`. Back up both independently. If you lose `CERTGUARD_MASTER_KEY`, you cannot recover encrypted secrets or the agent CA private key.
+- **Single-token dashboard authentication.** Dashboard and provider API routes require an operator session when `CERTGUARD_ADMIN_TOKEN` is set. Startup refuses to bind an unauthenticated controller to a non-loopback host unless you set `CERTGUARD_ALLOW_UNAUTHENTICATED_DASHBOARD=1` behind an authenticated reverse proxy. Sessions use an opaque `__Host-certguard_session` cookie (`HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/`, no `Domain`) backed by in-memory SHA-256 hashes (max 64 sessions, lost on restart). Multi-user RBAC, OIDC, and login rate limiting are not included in `v0.1.0`.
+- **Separate master key storage.** `SecretBox` encrypts Cloudflare API tokens, failure webhook URLs, the agent CA private key envelope, and the ACME account key envelope (`acme-account.key.enc`) with `CERTGUARD_MASTER_KEY`. Store `CERTGUARD_MASTER_KEY` separately from `/data`. Back up both independently. If you lose `CERTGUARD_MASTER_KEY`, you cannot recover encrypted secrets, the agent CA private key, or the ACME account key.
 - **Join token handling.** Pass single-use join tokens to `certguard agent enroll` with `--token-stdin` or `--token-file`. Do not pass tokens as command-line arguments because process listings expose them.
 - **Agent mTLS and controller pinning.** Agents open outbound mTLS WebSocket connections with no inbound ports. Verify the controller certificate with `--ca-cert` or `--pin-spki-sha256` when system roots do not trust the controller certificate.
 - **Shell-free service adapters.** The nginx adapter runs fixed argument arrays without a shell (`shell=False`). Do not wrap adapter commands in a shell interpreter.

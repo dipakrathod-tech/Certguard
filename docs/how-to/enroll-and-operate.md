@@ -57,7 +57,7 @@ Complete these steps to request and issue a certificate:
 
 The `Issuance` pill moves through `awaiting_csr`, `pending_dns`, `renewing`, and `issued`. The `Deployment` pill tracks the latest applied `DeploymentReported.outcome` separately from `skipped_stale` fencing events.
 
-In `v0.1.0`, the `certguard controller` CLI command calls `create_app(config)` without instantiating `Rfc8555Client` or `AriClient`. Wire live ACME clients into `create_app()` before you run unattended production renewals.
+To run unattended ACME renewals from `certguard controller`, start the controller with `CERTGUARD_ACME_DIRECTORY_URL` set and `CERTGUARD_ACME_TOS_AGREED=1` for new or uncached accounts. The controller persists the `SecretBox`-encrypted ECDSA P-256 account key in `acme-account.key.enc` and caches the account URL in `acme-account.json` under `CERTGUARD_DATA_DIR`. See [Deploy the Certguard controller](deploy-controller.md) for all environment variables.
 
 ## Recover from deployment failures and rate limits
 
