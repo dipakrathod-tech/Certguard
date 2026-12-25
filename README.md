@@ -111,12 +111,10 @@ For local development setup and test commands, see [CONTRIBUTING.md](CONTRIBUTIN
 
 ## Limits in `v0.1.0`
 
-Phase 1 is merged on `main`, and `v0.1.0` is not tagged yet.
-
-- No built-in dashboard authentication. Bind the controller to `127.0.0.1` or place it behind an authenticated reverse proxy.
-- The `certguard controller` CLI does not instantiate live ACME or ARI clients automatically yet. Wire them into the app before unattended production renewals.
+- Single shared operator token (`CERTGUARD_ADMIN_TOKEN`) with in-memory sessions. Non-loopback binds fail closed unless you set `CERTGUARD_ADMIN_TOKEN` or opt out with `CERTGUARD_ALLOW_UNAUTHENTICATED_DASHBOARD=1` behind an authenticated reverse proxy. Multi-user RBAC, OIDC, login rate limiting, and persistent sessions are not included.
+- Live ACME and ARI clients start automatically only when you set `CERTGUARD_ACME_DIRECTORY_URL`. Registering a new or uncached ACME account requires `CERTGUARD_ACME_TOS_AGREED=1`.
 - SQLite is the default database. PostgreSQL support is planned through `DATABASE_URL` but not yet tested.
-- Ships with Cloudflare DNS-01, a Python agent, and an nginx adapter. Additional providers, adapters, multi-user RBAC, account key rollover, and a static Go agent are planned after `v0.1.0`.
+- Ships with Cloudflare DNS-01, a Python agent, and an nginx adapter. Additional DNS providers, adapters, scoped API keys, account key rollover, and a static Go agent are planned after `v0.1.0`.
 
 ## Documentation
 

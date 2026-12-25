@@ -4,9 +4,9 @@ This file lists all notable changes to Certguard.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-25
 
-No `v0.1.0` tag or release exists yet. This section tracks the initial `main` implementation and open-source readiness changes.
+Initial public release of Certguard.
 
 ### Added
 
@@ -15,6 +15,8 @@ No `v0.1.0` tag or release exists yet. This section tracks the initial `main` im
 - At-rest AEAD encryption and internal agent CA helpers for agent mTLS certificates.
 - ACME RFC 8555 issuance, RFC 9773 ACME Renewal Information (ARI) polling, and a local 5-certificate per-7-day rate-limit guard with explicit override support.
 - Delegated DNS-01 validation through Cloudflare and RFC 8659 and RFC 8657 CAA preflight checks.
+- Automatic ACME (`Rfc8555Client`) and ARI (`AriClient`) startup wiring when `CERTGUARD_ACME_DIRECTORY_URL` is set, with encrypted ECDSA P-256 account key storage (`acme-account.key.enc`), cached registration metadata (`acme-account.json`), explicit `CERTGUARD_ACME_TOS_AGREED=1` opt-in, and end-to-end Docker Pebble CLI verification.
+- Optional `CERTGUARD_ADMIN_TOKEN` dashboard authentication with `__Host-certguard_session` opaque cookie sessions (`HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/`, in-memory SHA-256 hashes), sign-in screen, sidebar **Sign out**, and fail-closed startup on non-loopback binds.
 - Background issuance and ARI renewal scheduling loops.
 - Derived certificate status tracking and failure webhook notifications.
 - Standalone Linux agent CLI (`certguard agent enroll` and `certguard agent run`) with local state storage and live TLS handshake probes.
@@ -32,11 +34,14 @@ No `v0.1.0` tag or release exists yet. This section tracks the initial `main` im
 - Agents generate domain private keys on the target server and connect outbound over mTLS WebSockets.
 - Agents verify the controller certificate with `--ca-cert` or `--pin-spki-sha256`.
 - `certguard agent enroll` reads single-use join tokens from `--token-stdin` or `--token-file` instead of command-line arguments.
-- AEAD encryption protects Cloudflare API tokens, failure webhook URLs, and the agent CA private key envelope at rest with `CERTGUARD_MASTER_KEY`.
+- AEAD encryption protects Cloudflare API tokens, failure webhook URLs, the agent CA private key envelope, and the ACME account key envelope at rest with `CERTGUARD_MASTER_KEY`.
+- Non-loopback controller binds fail closed before creating files under `data_dir` unless `CERTGUARD_ADMIN_TOKEN` or `CERTGUARD_ALLOW_UNAUTHENTICATED_DASHBOARD=1` is set. Agent routes (`/api/health`, `/api/agents/enroll`, `/api/agents/reenroll`, and `WS /api/agents/ws`) remain exempt from operator session checks.
 - The nginx adapter runs fixed argument arrays without a shell (`shell=False`).
 - The `runtime` container stage runs as the non-root `certguard` user and sets `/data` to mode `0700`.
 
 ### Known limits
 
-- Dashboard API endpoints do not include built-in operator authentication in `0.1.0`. Bind `CERTGUARD_HOST` or the published port to `127.0.0.1`, or place the controller behind an authenticated reverse proxy.
-- `certguard controller` calls `create_app(config)` without attaching live ACME (RFC 8555) or ARI (RFC 9773) clients automatically.
+- Operator authentication supports one shared `CERTGUARD_ADMIN_TOKEN` with in-memory sessions (max 64, cleared on restart). Multi-user RBAC, OIDC, login rate limiting, and DB-backed sessions are planned after `0.1.0`.
+- `certguard controller` activates live ACME and ARI clients only when `CERTGUARD_ACME_DIRECTORY_URL` is set.
+- Cloudflare is the only built-in DNS-01 provider in `0.1.0`.
+- SQLite is the default database. PostgreSQL through `DATABASE_URL` is not yet tested.
