@@ -2,6 +2,7 @@ import type {
   AgentDto,
   AgentListResponse,
   AuditLogPageDto,
+  AuthStatusResponse,
   CaaCheckRequest,
   CaaCheckResponse,
   CertificateDetailDto,
@@ -33,6 +34,7 @@ export class ApiError extends Error {
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
+    credentials: "same-origin",
     ...init,
     headers: {
       "Content-Type": "application/json",
@@ -55,6 +57,19 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getAuthStatus: () => requestJson<AuthStatusResponse>("/api/auth/status"),
+
+  signIn: (token: string) =>
+    requestJson<AuthStatusResponse>("/api/auth/session", {
+      method: "POST",
+      body: JSON.stringify({ token }),
+    }),
+
+  signOut: () =>
+    requestJson<AuthStatusResponse>("/api/auth/session", {
+      method: "DELETE",
+    }),
+
   getOverview: () => requestJson<OverviewResponse>("/api/overview"),
 
   listCertificates: (params?: {
