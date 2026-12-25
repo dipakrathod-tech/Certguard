@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -15,10 +14,11 @@ import dns.name
 import dns.rcode
 import dns.rdatatype
 
+from certguard.controller.dns.solver import DnsConfigError, validate_dns_hostname
+
 _KNOWN_TAGS = frozenset({"issue", "issuewild", "iodef"})
 _CRITICAL_FLAG = 0x80
 _MAX_CNAME_HOPS = 8
-_DNS_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
 
 class CaaLookupError(Exception):
@@ -81,15 +81,10 @@ def parse_caa_value(raw_value: str) -> tuple[str, tuple[tuple[str, str], ...]]:
 
 
 def _validate_dns_labels(domain: str, *, field_name: str) -> None:
-    if (
-        not domain
-        or len(domain) > 253
-        or any(ch.isspace() or ord(ch) < 32 or ord(ch) >= 127 or ch in "/\\:?#@," for ch in domain)
-    ):
-        raise CaaInvalidInputError(f"{field_name} must be a non-empty DNS name")
-    labels = domain.split(".")
-    if any(not label or len(label) > 63 or not _DNS_LABEL_RE.fullmatch(label) for label in labels):
-        raise CaaInvalidInputError(f"{field_name} contains an invalid DNS label")
+    try:
+        validate_dns_hostname(domain, field_name=field_name, allow_wildcard=False)
+    except DnsConfigError as exc:
+        raise CaaInvalidInputError(str(exc)) from exc
     try:
         dns.name.from_text(domain)
     except dns.exception.DNSException as exc:
@@ -352,7 +347,9 @@ async def check_caa_preflight(
     ):
         raise CaaLookupError("timeout must be a positive finite number")
     norm_expected_acct = (
-        expected_account_uri.strip() if expected_account_uri is not None else None
+        (expected_account_uri.strip() or None)
+        if expected_account_uri is not None
+        else None
     )
 
     if resolver is not None:

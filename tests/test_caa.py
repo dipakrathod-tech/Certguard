@@ -408,6 +408,12 @@ async def test_invalid_identifier_raises_caa_lookup_error() -> None:
         ("example.com", "ca$x.org"),
         ("example.com", "ca|id.org"),
         ("example.com", "ca!x.org"),
+        ("999.999.999.999", "letsencrypt.org"),
+        ("example.com", "999.999.999.999"),
+        ("256.0.0.1", "letsencrypt.org"),
+        ("01.02.03.04", "letsencrypt.org"),
+        ("1.2.3", "letsencrypt.org"),
+        ("12345", "letsencrypt.org"),
     ],
 )
 async def test_invalid_dns_and_ca_labels_rejected(
@@ -417,3 +423,26 @@ async def test_invalid_dns_and_ca_labels_rejected(
     _, resolver = _make_resolver({})
     with pytest.raises(CaaInvalidInputError):
         await check_caa_preflight(identifier, ca_domain=ca_domain, resolver=resolver)
+
+
+async def test_blank_expected_account_uri_matches_none() -> None:
+    _, resolver = _make_resolver(
+        {
+            "example.com": CaaQueryResponse(
+                records=((0, "issue", f"letsencrypt.org; accounturi={ACCOUNT_URI}"),)
+            )
+        }
+    )
+    none_res = await check_caa_preflight(
+        "example.com",
+        expected_account_uri=None,
+        resolver=resolver,
+    )
+    for blank in ("", "   "):
+        blank_res = await check_caa_preflight(
+            "example.com",
+            expected_account_uri=blank,
+            resolver=resolver,
+        )
+        assert blank_res.allowed is False
+        assert blank_res.reason == none_res.reason

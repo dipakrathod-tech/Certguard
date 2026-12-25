@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from sqlalchemy.exc import OperationalError, ProgrammingError
 from certguard.controller.crypto import SecretBox, SecretBoxError
 from certguard.controller.db.models import ControllerSettings
 from certguard.controller.db.store import Store
+from certguard.controller.dns.solver import DnsConfigError, validate_dns_hostname
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +46,25 @@ def validate_webhook_url(raw_url: str) -> str:
     hostport = parts.netloc.rsplit("@", 1)[-1]
     if hostport.endswith(":"):
         raise ValueError("webhook_url must be a valid http or https URL")
+    if "%" in hostname:
+        raise ValueError("webhook_url must not contain an IPv6 zone identifier")
+    if ":" in hostname:
+        try:
+            ipaddress.IPv6Address(hostname)
+        except ValueError as exc:
+            raise ValueError("webhook_url must be a valid http or https URL") from exc
+    else:
+        try:
+            parsed = httpx.URL(cleaned)
+            raw_host = parsed.raw_host.decode("ascii")
+        except (httpx.InvalidURL, ValueError) as exc:
+            raise ValueError("webhook_url must be a valid http or https URL") from exc
+        if ".." in raw_host:
+            raise ValueError("webhook_url must be a valid http or https URL")
+        try:
+            validate_dns_hostname(raw_host, field_name="webhook_url host")
+        except DnsConfigError as exc:
+            raise ValueError("webhook_url must be a valid http or https URL") from exc
     return cleaned
 
 
@@ -107,7 +128,7 @@ class WebhookNotifier:
                 follow_redirects=False,
             ) as client:
                 response = await client.post(url, json=payload)
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
             return WebhookResult(
                 ok=False,
                 status_code=None,

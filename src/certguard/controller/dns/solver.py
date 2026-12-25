@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import re
 from dataclasses import dataclass
 from typing import Protocol
@@ -28,6 +29,7 @@ class DnsRecordRef:
 
 
 _TXT_UNESCAPE_RE = re.compile(r'\\(["\\])')
+_DNS_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
 
 def normalize_dns_name(name: str) -> str:
@@ -39,6 +41,41 @@ def normalize_dns_name(name: str) -> str:
         raise DnsConfigError("DNS name must not be empty")
     if any(ch.isspace() for ch in normalized):
         raise DnsConfigError("DNS name must not contain whitespace")
+    return normalized
+
+
+def validate_dns_hostname(
+    name: str,
+    *,
+    field_name: str = "DNS name",
+    allow_wildcard: bool = False,
+) -> str:
+    """Normalize and validate an RFC 1123 DNS hostname (optionally with one leading wildcard)."""
+    if not isinstance(name, str):
+        raise DnsConfigError(f"{field_name} must be a string")
+    raw = name.strip().lower()
+    if raw.endswith(".."):
+        raise DnsConfigError(f"{field_name} contains an empty DNS label")
+    normalized = raw.removesuffix(".")
+    if (
+        not normalized
+        or len(normalized) > 253
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) >= 127 for ch in normalized)
+    ):
+        raise DnsConfigError(f"{field_name} must be a non-empty DNS name")
+    check_name = normalized
+    if allow_wildcard and normalized.startswith("*."):
+        check_name = normalized[2:]
+        if not check_name:
+            raise DnsConfigError(f"wildcard {field_name} must include a base domain")
+    labels = check_name.split(".")
+    if any(not label or len(label) > 63 or not _DNS_LABEL_RE.fullmatch(label) for label in labels):
+        raise DnsConfigError(f"{field_name} contains an invalid DNS label")
+    if all(label.isascii() and label.isdigit() for label in labels):
+        try:
+            ipaddress.IPv4Address(check_name)
+        except ValueError as exc:
+            raise DnsConfigError(f"{field_name} is not a valid IPv4 address") from exc
     return normalized
 
 
