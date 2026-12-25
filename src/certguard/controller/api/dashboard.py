@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from cryptography import x509
@@ -303,6 +304,23 @@ class PolicyPatchRequest(_StrictRequest):
 
 class InstanceCreateRequest(_StrictRequest):
     policy_id: str = Field(min_length=1, max_length=64)
+    agent_id: str = Field(min_length=1, max_length=64)
+    listen_address: str = Field(default="127.0.0.1", min_length=1, max_length=255)
+    listen_port: int = Field(default=443, ge=1, le=65535)
+    sni_hostname: str = Field(min_length=1, max_length=255)
+    adapter: str = Field(default="nginx", min_length=1, max_length=64)
+
+    @field_validator("listen_address", "sni_hostname", "adapter")
+    @classmethod
+    def _non_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("value must not be blank")
+        return cleaned
+
+
+class CertificateWithPolicyCreateRequest(_StrictRequest):
+    policy: PolicyCreateRequest
     agent_id: str = Field(min_length=1, max_length=64)
     listen_address: str = Field(default="127.0.0.1", min_length=1, max_length=255)
     listen_port: int = Field(default=443, ge=1, le=65535)
@@ -1464,6 +1482,113 @@ async def create_certificate_instance(
         return await _load_certificate_detail(session, hub, instance_id, now)
 
 
+@router.post(
+    "/certificates/with-policy",
+    response_model=CertificateDetailDto,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_certificate_with_policy(
+    payload: CertificateWithPolicyCreateRequest,
+    request: Request,
+) -> CertificateDetailDto:
+    store: Store = request.app.state.store
+    hub: AgentHub = request.app.state.hub
+    now = utc_now()
+    policy_id = uuid4().hex
+    instance_id = uuid4().hex
+
+    try:
+        async with store.write() as session:
+            agent = await session.get(Agent, payload.agent_id)
+            if agent is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="agent not found",
+                )
+            if agent.revoked_at is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="agent has been revoked",
+                )
+            if payload.adapter not in agent.supported_adapters:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"adapter {payload.adapter!r} is not supported by agent {agent.id}",
+                )
+            session.add(
+                CertificatePolicy(
+                    id=policy_id,
+                    identifiers=payload.policy.identifiers,
+                    ca_environment=payload.policy.ca_environment,
+                    challenge_method="dns-01",
+                    delegated_cname_target=payload.policy.delegated_cname_target,
+                    key_algorithm=payload.policy.key_algorithm,
+                    rekey=payload.policy.rekey,
+                    caa_check_enabled=payload.policy.caa_check_enabled,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            session.add(
+                AuditLog(
+                    id=uuid4().hex,
+                    actor=_OPERATOR_ACTOR,
+                    entity_type="certificate_policy",
+                    entity_id=policy_id,
+                    event_type="policy_created",
+                    detail_json={
+                        "identifiers": payload.policy.identifiers,
+                        "ca_environment": payload.policy.ca_environment,
+                        "delegated_cname_target": payload.policy.delegated_cname_target,
+                        "key_algorithm": payload.policy.key_algorithm,
+                        "rekey": payload.policy.rekey,
+                    },
+                    created_at=now,
+                )
+            )
+            await session.flush()
+            session.add(
+                ServerCertificateInstance(
+                    id=instance_id,
+                    policy_id=policy_id,
+                    agent_id=payload.agent_id,
+                    listen_address=payload.listen_address,
+                    listen_port=payload.listen_port,
+                    sni_hostname=payload.sni_hostname,
+                    adapter=payload.adapter,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            session.add(
+                AuditLog(
+                    id=uuid4().hex,
+                    actor=_OPERATOR_ACTOR,
+                    entity_type="server_certificate_instance",
+                    entity_id=instance_id,
+                    event_type="instance_created",
+                    detail_json={
+                        "policy_id": policy_id,
+                        "agent_id": payload.agent_id,
+                        "adapter": payload.adapter,
+                        "listen_address": payload.listen_address,
+                        "listen_port": payload.listen_port,
+                        "sni_hostname": payload.sni_hostname,
+                    },
+                    created_at=now,
+                )
+            )
+    except IntegrityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="certificate instance binding already exists",
+        ) from exc
+
+    await hub.notify_agent(payload.agent_id)
+    async with store.read() as session:
+        return await _load_certificate_detail(session, hub, instance_id, now)
+
+
 @router.post("/certificates/{instance_id}/retry-deploy", response_model=RetryDeployResponse)
 async def retry_deploy(instance_id: str, request: Request) -> RetryDeployResponse:
     store: Store = request.app.state.store
@@ -1601,6 +1726,7 @@ async def set_rate_limit_override(
         dto = _rate_limit_dto(policy, buckets, latest_req, now)
 
     if payload.enabled and issuance_loop is not None:
+        issuance_loop.clear_order_backoff(latest_req.id)
         issuance_loop.wake()
     return dto
 
@@ -1677,8 +1803,11 @@ async def create_agent_join_token(
         actor=_OPERATOR_ACTOR,
         now=now,
     )
-    host_header = request.headers.get("host") or f"127.0.0.1:{config.port}"
-    controller_url = config.public_url or f"https://{host_header}"
+    if config.public_url is not None:
+        controller_url = config.public_url
+    else:
+        raw_host = request.headers.get("host") or f"127.0.0.1:{config.port}"
+        controller_url = f"https://{_validate_host_header(raw_host)}"
     spki_pin = _compute_controller_spki_pin(config)
     parts = [
         "certguard",
@@ -1746,6 +1875,41 @@ async def revoke_agent_endpoint(agent_id: str, request: Request) -> AgentDto:
             ).scalar_one()
         )
     return _agent_dtos([agent], {agent_id: count}, hub.connected_agent_ids())[0]
+
+
+def _validate_host_header(raw_host: str) -> str:
+    cleaned = raw_host.strip()
+    if (
+        not cleaned
+        or any(ch.isspace() or ord(ch) < 32 or ch in "/?#@'\";" for ch in cleaned)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="invalid Host header; configure CERTGUARD_PUBLIC_URL",
+        )
+    parts = urlsplit(f"https://{cleaned}")
+    try:
+        hostname = parts.hostname
+        _ = parts.port
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="invalid Host header; configure CERTGUARD_PUBLIC_URL",
+        ) from exc
+    if (
+        not hostname
+        or parts.path
+        or parts.query
+        or parts.fragment
+        or parts.username is not None
+        or parts.password is not None
+        or parts.netloc != cleaned
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="invalid Host header; configure CERTGUARD_PUBLIC_URL",
+        )
+    return cleaned
 
 
 def _events_for_category(category: str) -> tuple[str, ...] | None:

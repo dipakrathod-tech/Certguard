@@ -639,14 +639,17 @@ def summarize_rate_limit_bucket(
 
 
 def mask_webhook_url(raw_url: str) -> str:
-    """Return scheme, host, and first path segment without credentials, query, or fragment."""
+    """Return scheme and host without credentials, path segments, query, or fragment."""
     parts = urlsplit(raw_url.strip())
     host = parts.hostname or ""
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
     netloc = f"{host}:{parts.port}" if parts.port is not None else host
-    segments = [seg for seg in parts.path.split("/") if seg]
-    if not segments:
+    has_hidden_suffix = (
+        any(seg for seg in parts.path.split("/"))
+        or bool(parts.query)
+        or bool(parts.fragment)
+    )
+    if not has_hidden_suffix:
         return f"{parts.scheme}://{netloc}"
-    suffix = "/..." if len(segments) > 1 or parts.query or parts.fragment else ""
-    return f"{parts.scheme}://{netloc}/{segments[0]}{suffix}"
+    return f"{parts.scheme}://{netloc}/..."

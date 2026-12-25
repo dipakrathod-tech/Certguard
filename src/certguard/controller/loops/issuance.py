@@ -351,7 +351,7 @@ class IssuanceLoop:
     ) -> None:
         self._store = store
         self._acme = acme
-        self._solver = solver
+        self._solver: ChallengeSolver | None = solver
         self._rate_limit_gate = (
             rate_limit_gate if rate_limit_gate is not None else RateLimitGate()
         )
@@ -388,9 +388,13 @@ class IssuanceLoop:
     def wake(self) -> None:
         self._wake_event.set()
 
-    def set_solver(self, solver: ChallengeSolver) -> None:
-        """Replace the active ChallengeSolver for subsequent DNS-01 calls."""
+    def set_solver(self, solver: ChallengeSolver | None) -> None:
+        """Replace or clear the active ChallengeSolver for subsequent DNS-01 calls."""
         self._solver = solver
+
+    def clear_order_backoff(self, request_id: str) -> None:
+        """Clear in-memory create_order backoff so the next tick retries immediately."""
+        self._create_order_backoff.pop(request_id, None)
 
     def _now(self) -> datetime:
         return _ensure_utc(self._clock(), label="clock()")
@@ -414,6 +418,8 @@ class IssuanceLoop:
         *,
         override_request_ids: Collection[str] = (),
     ) -> IssuanceTickSummary:
+        if self._solver is None:
+            return _MutableTickCounts().freeze()
         now = self._now()
         overrides = frozenset(override_request_ids)
         targets = await self._load_targets()
@@ -436,6 +442,7 @@ class IssuanceLoop:
                         target.request_id in overrides
                         or target.rate_limit_override_granted_at is not None
                     ),
+                    clear_backoff=target.request_id in overrides,
                     counts=counts,
                     failed_cleanups=failed_cleanups,
                 )
@@ -542,6 +549,7 @@ class IssuanceLoop:
         *,
         now: datetime,
         operator_override: bool,
+        clear_backoff: bool = False,
         counts: _MutableTickCounts,
         failed_cleanups: set[tuple[str, str]] | None = None,
     ) -> None:
@@ -556,6 +564,7 @@ class IssuanceLoop:
                 target,
                 now=now,
                 operator_override=operator_override,
+                clear_backoff=clear_backoff,
                 counts=counts,
             )
             if created is None:
@@ -652,11 +661,12 @@ class IssuanceLoop:
         *,
         now: datetime,
         operator_override: bool,
+        clear_backoff: bool = False,
         counts: _MutableTickCounts,
     ) -> tuple[str, AcmeOrder] | None:
         backoff = self._create_order_backoff.get(target.request_id)
         if backoff is not None:
-            if operator_override:
+            if clear_backoff:
                 self._create_order_backoff.pop(target.request_id, None)
             elif now < backoff.next_retry_at:
                 return None
@@ -1084,14 +1094,17 @@ class IssuanceLoop:
             if ch.authorization_status != "pending" or ch.status != "pending":
                 continue
 
-            ref = await self._solver.present(delegated_name, ch.dns_record_value)
+            solver = self._solver
+            if solver is None:
+                return None
+            ref = await solver.present(delegated_name, ch.dns_record_value)
             self._active_dns_refs[(order_id, ch.identifier)] = ref
             await self._persist_challenge_dns_ref(
                 order_id=order_id,
                 identifier=ch.identifier,
                 ref=ref,
             )
-            propagated = await self._solver.verify_propagation(
+            propagated = await solver.verify_propagation(
                 delegated_name, ch.dns_record_value
             )
             if not propagated:
@@ -1540,10 +1553,11 @@ class IssuanceLoop:
                     record_name=row.dns_record_name,
                     record_value=row.dns_record_value,
                 )
-        if ref is None:
+        solver = self._solver
+        if ref is None or solver is None:
             return
         try:
-            await self._solver.cleanup(ref)
+            await solver.cleanup(ref)
         except DnsSolverError as exc:
             if failed_cleanups is not None:
                 failed_cleanups.add(key)

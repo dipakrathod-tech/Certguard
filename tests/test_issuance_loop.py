@@ -2265,3 +2265,38 @@ async def test_persisted_rate_limit_override_and_set_solver(tmp_path: Path) -> N
             buckets = list((await session.execute(select(RateLimitBucket))).scalars().all())
             assert any(b.operator_override is True and b.order_id is not None for b in buckets)
 
+
+async def test_persisted_rate_limit_override_honors_retry_after_backoff(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    clock = _MutableClock(now)
+    async with await _init_store(tmp_path) as store:
+        await _seed_instance(store, now=now, identifiers=("example.com",))
+        async with store.write() as session:
+            req = (await session.execute(select(CertificateRequest))).scalar_one()
+            req.rate_limit_override_granted_at = now
+            req.rate_limit_override_actor = "controller:operator"
+
+        call_times: list[datetime] = []
+
+        class _RateLimitedAcme(_FakeAcme):
+            async def create_order(self, identifiers, *, replaces_cert_id=None):  # type: ignore[no-untyped-def]
+                call_times.append(clock.current)
+                raise AcmeRateLimitError(
+                    "rateLimited",
+                    status_code=429,
+                    retry_after_seconds=3600.0,
+                )
+
+        acme = _RateLimitedAcme(store, clock)
+        solver = _FakeSolver(store, propagate=True)
+        loop = IssuanceLoop(store, acme, solver, caa_resolver=_allow_caa, clock=clock)
+
+        await loop.run_once()
+        clock.advance(timedelta(seconds=5))
+        await loop.run_once()
+        clock.advance(timedelta(seconds=5))
+        await loop.run_once()
+
+        assert len(call_times) == 1
+
+

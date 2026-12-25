@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+WEBHOOK_URL_CONTEXT = b"certguard:notify:webhook-url"
+
 
 def validate_webhook_url(raw_url: str) -> str:
     """Validate an operator-configured HTTP(S) webhook URL."""
@@ -16,7 +18,12 @@ def validate_webhook_url(raw_url: str) -> str:
     if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
         raise ValueError("webhook_url must not be blank or contain whitespace")
     parts = urlsplit(cleaned)
-    if parts.scheme not in {"http", "https"} or not parts.netloc:
+    try:
+        hostname = parts.hostname
+        _ = parts.port
+    except ValueError as exc:
+        raise ValueError("webhook_url must be a valid http or https URL") from exc
+    if parts.scheme not in {"http", "https"} or not hostname:
         raise ValueError("webhook_url must be a valid http or https URL")
     return cleaned
 

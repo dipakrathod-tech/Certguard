@@ -158,6 +158,15 @@ export interface CertificateSummaryDto {
   updated_at: string
 }
 
+export interface CertificateWithPolicyCreateRequest {
+  adapter?: string
+  agent_id: string
+  listen_address?: string
+  listen_port?: number
+  policy: PolicyCreateRequest
+  sni_hostname: string
+}
+
 export interface ChallengeSummaryDto {
   challenge_type: string
   created_at: string
