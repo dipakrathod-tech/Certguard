@@ -53,6 +53,11 @@ export interface AuditLogPageDto {
   next_cursor: string | null
 }
 
+export interface AuthStatusResponse {
+  auth_required: boolean
+  authenticated: boolean
+}
+
 export interface CaaCheckRequest {
   ca_domain?: string | null
   expected_account_uri?: string | null
@@ -382,6 +387,10 @@ export interface RetryDeployResponse {
   deployment_epoch: number
   instance_id: string
   notified: boolean
+}
+
+export interface SessionLoginRequest {
+  token: string
 }
 
 export interface ValidationError {

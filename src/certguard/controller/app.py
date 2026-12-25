@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from uvicorn.protocols.http.h11_impl import H11Protocol
@@ -20,8 +20,10 @@ from certguard.controller.acme.provider import ACMEProvider
 from certguard.controller.acme.rfc8555 import Rfc8555Client
 from certguard.controller.agents.hub import AgentHub
 from certguard.controller.api.agents import router as agents_router
+from certguard.controller.api.auth import router as auth_router
 from certguard.controller.api.dashboard import router as dashboard_router
 from certguard.controller.api.providers import router as providers_router
+from certguard.controller.auth import OperatorAuthService, require_operator_session
 from certguard.controller.config import (
     ControllerConfig,
     build_acme_ssl_context,
@@ -29,6 +31,7 @@ from certguard.controller.config import (
     load_or_create_acme_account,
     load_or_create_agent_ca,
     save_acme_account_metadata,
+    validate_startup_auth_policy,
 )
 from certguard.controller.crypto import AgentCA, SecretBox
 from certguard.controller.db.store import Store
@@ -98,6 +101,7 @@ def create_app(
     ari_client: AriClient | None = None,
     hub: AgentHub | None = None,
     notifier: WebhookNotifier | None = None,
+    auth_service: OperatorAuthService | None = None,
     caa_resolver: Any = None,
     issuance_poll_interval_seconds: float = 5.0,
     ari_poll_interval_seconds: float = 60.0,
@@ -313,6 +317,14 @@ def create_app(
                     if owns_store:
                         await active_store.dispose()
 
+    active_auth_service = (
+        auth_service
+        if auth_service is not None
+        else OperatorAuthService(
+            config.admin_token,
+            session_ttl_seconds=config.session_ttl_seconds,
+        )
+    )
     app = FastAPI(title="Certguard Controller", lifespan=_lifespan)
     app_ref["app"] = app
     app.state.config = config
@@ -325,12 +337,14 @@ def create_app(
     app.state.solver = solver
     app.state.caa_resolver = caa_resolver
     app.state.notifier = notifier if notifier is not None else WebhookNotifier()
+    app.state.auth_service = active_auth_service
     app.state.issuance_loop = issuance_loop
     app.state.ari_loop = ari_loop
     app.state.apply_solver = _apply_solver
     app.include_router(agents_router)
-    app.include_router(dashboard_router)
-    app.include_router(providers_router)
+    app.include_router(auth_router)
+    app.include_router(dashboard_router, dependencies=[Depends(require_operator_session)])
+    app.include_router(providers_router, dependencies=[Depends(require_operator_session)])
     _mount_web_dist(app, config.web_dist_dir)
     return app
 
@@ -430,6 +444,7 @@ def build_uvicorn_server(
     port_override: int | None = None,
 ) -> uvicorn.Server:
     """Build a uvicorn Server configured with mTLS peer-cert extraction."""
+    validate_startup_auth_policy(config)
     if config.tls_cert_path is None or config.tls_key_path is None:
         raise ValueError("tls_cert_path and tls_key_path are required for TLS server startup")
     agent_ca: AgentCA = app.state.agent_ca
