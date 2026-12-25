@@ -38,7 +38,8 @@ function deriveCnameTarget(
     }
   }
   if (!bestZone) return null
-  return `${host.replaceAll(".", "-")}.${bestZone}`
+  const label = host.replaceAll(".", "-")
+  return label.length <= 63 ? `${label}.${bestZone}` : `${host}.${bestZone}`
 }
 
 interface NewCertificateDialogProps {

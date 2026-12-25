@@ -2358,6 +2358,7 @@ async def test_dns_cleanup_failed_emits_on_failure_callback(tmp_path: Path) -> N
 async def test_issuance_loop_throttles_repeat_failure_webhooks_and_wraps_label_too_long(
     tmp_path: Path,
 ) -> None:
+    from certguard.controller.acme.ratelimit import compute_identifiers_hash
     from certguard.controller.dns.cloudflare import CloudflareDnsSolver
     from certguard.controller.dns.solver import DnsSolverError
 
@@ -2384,22 +2385,51 @@ async def test_issuance_loop_throttles_repeat_failure_webhooks_and_wraps_label_t
             now=now,
             identifiers=("clean.example.com",),
         )
-        await _seed_instance(
-            store,
-            instance_id="i-rl",
-            policy_id="p-rl",
-            request_id="r-rl",
-            now=now,
-            identifiers=("rl.example.com",),
-        )
-        await _seed_instance(
-            store,
-            instance_id="i-rec",
-            policy_id="p-rec",
-            request_id="r-rec",
-            now=now,
-            identifiers=("rec.example.com",),
-        )
+        async with store.write() as session:
+            for inst_id, pol_id, req_id, ident in (
+                ("i-rl", "p-rl", "r-rl", "rl.example.com"),
+                ("i-rec", "p-rec", "r-rec", "rec.example.com"),
+            ):
+                session.add(
+                    CertificatePolicy(
+                        id=pol_id,
+                        identifiers=[ident],
+                        ca_environment="production",
+                        challenge_method="dns-01",
+                        delegated_cname_target="_acme-challenge.auth.example.net.",
+                        key_algorithm="ecdsa-p256",
+                        rekey=True,
+                        caa_check_enabled=True,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                session.add(
+                    ServerCertificateInstance(
+                        id=inst_id,
+                        policy_id=pol_id,
+                        agent_id="agent-1",
+                        desired_generation=1,
+                        listen_address="0.0.0.0",
+                        listen_port=443,
+                        sni_hostname=ident,
+                        adapter="nginx",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                await session.flush()
+                session.add(
+                    CertificateRequest(
+                        id=req_id,
+                        instance_id=inst_id,
+                        generation=1,
+                        csr_pem=_make_csr_pem((ident,)),
+                        public_key_spki_sha256="b" * 64,
+                        submitted_by_agent_id="agent-1",
+                        created_at=now,
+                    )
+                )
         async with store.write() as session:
             session.add(
                 Order(
@@ -2434,8 +2464,8 @@ async def test_issuance_loop_throttles_repeat_failure_webhooks_and_wraps_label_t
                         identifiers_hash=rl_hash,
                         ca_environment="production",
                         issued_at=now - timedelta(hours=idx + 1),
-                        order_id=f"old-{idx}",
-                        request_id=f"old-req-{idx}",
+                        order_id=None,
+                        request_id=None,
                     )
                 )
             session.add(
@@ -2456,29 +2486,11 @@ async def test_issuance_loop_throttles_repeat_failure_webhooks_and_wraps_label_t
                 raise DnsApiError("cloudflare 500")
 
         acme = _FakeAcme(store, clock)
-        acme.seed_order(
+        acme.orders["https://acme.test/order/rec"] = _FakeOrderState(
             "https://acme.test/order/rec",
-            AcmeOrder(
-                order_url="https://acme.test/order/rec",
-                status="pending",
-                identifiers=("rec.example.com",),
-                authorizations=("https://acme.test/authz/rec",),
-                finalize_url="https://acme.test/finalize/rec",
-            ),
-            (
-                AcmeChallenge(
-                    identifier="rec.example.com",
-                    wildcard=False,
-                    authorization_url="https://acme.test/authz/rec",
-                    authorization_status="pending",
-                    challenge_url="https://acme.test/chall/rec",
-                    challenge_type="dns-01",
-                    token="tok-rec",
-                    dns_record_name="_acme-challenge.rec.example.com",
-                    dns_record_value="txt-rec",
-                    status="pending",
-                ),
-            ),
+            ("rec.example.com",),
+            replaces_cert_id=None,
+            expires_at=now + timedelta(days=7),
         )
         solver = _FlakySolver(store, propagate=False)
         loop = IssuanceLoop(

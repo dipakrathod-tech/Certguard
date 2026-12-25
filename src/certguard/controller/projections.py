@@ -302,6 +302,8 @@ def derive_issuance_status(
         return "issued"
     if order_status == "invalid" or any(st == "invalid" for st in challenge_statuses):
         return "failed"
+    if latest_request_event_type == "reconciliation_failed":
+        return "failed"
     if order_status is None and latest_request_event_type in _FAILURE_REQUEST_EVENTS:
         return "failed"
     if order_status is None and latest_request_event_type == "rate_limit_blocked":
@@ -317,7 +319,16 @@ def derive_deployment_outcome(
     events: Sequence[AuditEventLike],
 ) -> DeploymentProjection:
     """Extract latest applied deployment outcome separately from stale-skip audit events."""
-    ordered = sorted(events, key=lambda e: e.created_at, reverse=True)
+    def _sort_key(event: AuditEventLike) -> tuple[datetime, int]:
+        raw_epoch = event.detail_json.get("deployment_epoch")
+        epoch = (
+            raw_epoch
+            if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool)
+            else -1
+        )
+        return (event.created_at, epoch)
+
+    ordered = sorted(events, key=_sort_key, reverse=True)
     applied: AppliedDeploymentOutcome | None = None
     last_logs: str | None = None
     last_applied_at: datetime | None = None
@@ -384,7 +395,9 @@ def derive_lifecycle_steps(
     ):
         dns_state: LifecycleStepState = "done"
         dns_detail = "Delegated DNS-01 TXT validated"
-    elif any(st == "invalid" for st in challenge_statuses):
+    elif any(st == "invalid" for st in challenge_statuses) or (
+        issuance_status == "failed" and order_status == "pending"
+    ):
         dns_state = "failed"
         dns_detail = last_error or "DNS-01 challenge failed"
     elif order_status == "pending":
@@ -462,8 +475,12 @@ def derive_lifecycle_steps(
         if retry_pending
         else (
             deployment.outcome
-            if deployment.last_applied_generation is None
-            or deployment.last_applied_generation == desired_generation
+            if deployment.last_applied_generation == desired_generation
+            or (
+                deployment.last_applied_generation is None
+                and desired_generation == 1
+                and issued_at is not None
+            )
             else None
         )
     )
@@ -681,4 +698,6 @@ def derive_delegated_cname_target(
     if not best_zone:
         return None
     label = host.replace(".", "-")
-    return f"{label}.{best_zone}"
+    if len(label) <= 63:
+        return f"{label}.{best_zone}"
+    return f"{host}.{best_zone}"

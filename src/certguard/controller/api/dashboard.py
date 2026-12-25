@@ -46,7 +46,7 @@ from certguard.controller.db.models import (
     utc_now,
 )
 from certguard.controller.db.store import Store
-from certguard.controller.dns.solver import DnsConfigError, normalize_dns_name
+from certguard.controller.dns.solver import DnsConfigError, validate_dns_hostname
 from certguard.controller.loops.issuance import IssuanceLoop
 from certguard.controller.projections import (
     AUDIT_EVENT_CLASSIFICATIONS,
@@ -250,7 +250,14 @@ class PolicyCreateRequest(_StrictRequest):
     @field_validator("identifiers")
     @classmethod
     def _clean_identifiers(cls, value: list[str]) -> list[str]:
-        return list(normalize_identifiers(value))
+        normalized = list(normalize_identifiers(value))
+        try:
+            return [
+                validate_dns_hostname(item, field_name="identifier", allow_wildcard=True)
+                for item in normalized
+            ]
+        except DnsConfigError as exc:
+            raise ValueError(str(exc)) from exc
 
     @field_validator("ca_environment")
     @classmethod
@@ -266,7 +273,12 @@ class PolicyCreateRequest(_StrictRequest):
         if value is None:
             return None
         try:
-            return normalize_dns_name(value)
+            return validate_dns_hostname(
+                value,
+                field_name="delegated_cname_target",
+                allow_wildcard=False,
+                allow_underscore_labels=True,
+            )
         except DnsConfigError as exc:
             raise ValueError(str(exc)) from exc
 
@@ -300,7 +312,14 @@ class PolicyPatchRequest(_StrictRequest):
     def _clean_opt_identifiers(cls, value: list[str] | None) -> list[str] | None:
         if value is None:
             return None
-        return list(normalize_identifiers(value))
+        normalized = list(normalize_identifiers(value))
+        try:
+            return [
+                validate_dns_hostname(item, field_name="identifier", allow_wildcard=True)
+                for item in normalized
+            ]
+        except DnsConfigError as exc:
+            raise ValueError(str(exc)) from exc
 
     @field_validator("ca_environment")
     @classmethod
@@ -318,7 +337,12 @@ class PolicyPatchRequest(_StrictRequest):
         if value is None:
             return None
         try:
-            return normalize_dns_name(value)
+            return validate_dns_hostname(
+                value,
+                field_name="delegated_cname_target",
+                allow_wildcard=False,
+                allow_underscore_labels=True,
+            )
         except DnsConfigError as exc:
             raise ValueError(str(exc)) from exc
 
@@ -640,11 +664,19 @@ async def _load_instance_bundles(
         if cert.instance_id not in latest_issued_by_inst:
             latest_issued_by_inst[cert.instance_id] = (cert, int(req_gen))
 
+    applied_epoch_expr = func.coalesce(
+        func.json_extract(AuditLog.detail_json, "$.deployment_epoch"),
+        -1,
+    )
     applied_rn = (
         func.row_number()
         .over(
             partition_by=AuditLog.entity_id,
-            order_by=(AuditLog.created_at.desc(), AuditLog.id.desc()),
+            order_by=(
+                AuditLog.created_at.desc(),
+                applied_epoch_expr.desc(),
+                AuditLog.id.desc(),
+            ),
         )
         .label("rn")
     )
@@ -687,7 +719,7 @@ async def _load_instance_bundles(
         await session.execute(
             select(AuditLog)
             .where(AuditLog.id.in_(audit_id_union))
-            .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
+            .order_by(AuditLog.created_at.desc(), applied_epoch_expr.desc(), AuditLog.id.desc())
         )
     ).scalars().all()
     req_event_rows = (
@@ -717,9 +749,21 @@ async def _load_instance_bundles(
             )
         )
     latest_req_event_by_req_id: dict[str, str] = {}
+    latest_req_event_key: dict[str, tuple[datetime, int, str]] = {}
     for row in req_event_rows:
         req_id = row.detail_json.get("request_id")
-        if isinstance(req_id, str) and req_id not in latest_req_event_by_req_id:
+        if not isinstance(req_id, str):
+            continue
+        ts_utc = (
+            row.created_at.replace(tzinfo=UTC)
+            if row.created_at.tzinfo is None
+            else row.created_at.astimezone(UTC)
+        )
+        priority = 0 if row.event_type == "csr_accepted" else 1
+        sort_key = (ts_utc, priority, row.id)
+        prev_key = latest_req_event_key.get(req_id)
+        if prev_key is None or sort_key > prev_key:
+            latest_req_event_key[req_id] = sort_key
             latest_req_event_by_req_id[req_id] = row.event_type
 
     bundles: list[_InstanceBundle] = []
@@ -1318,16 +1362,34 @@ async def _resolve_policy_defaults(
     if payload.delegated_cname_target is not None:
         return payload.delegated_cname_target, caa_enabled
     rules = settings.delegated_cname_rules_json if settings is not None else []
-    derived = derive_delegated_cname_target(payload.identifiers[0], rules)
-    if derived is None:
+    derived_targets: list[str] = []
+    for ident in payload.identifiers:
+        derived = derive_delegated_cname_target(ident, rules)
+        if derived is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "delegated_cname_target is required when no delegated CNAME rule matches "
+                    f"{ident!r}"
+                ),
+            )
+        derived_targets.append(derived)
+    primary_derived = derived_targets[0]
+    try:
+        return (
+            validate_dns_hostname(
+                primary_derived,
+                field_name="delegated_cname_target",
+                allow_wildcard=False,
+                allow_underscore_labels=True,
+            ),
+            caa_enabled,
+        )
+    except DnsConfigError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                "delegated_cname_target is required when no delegated CNAME rule matches "
-                f"{payload.identifiers[0]!r}"
-            ),
-        )
-    return derived, caa_enabled
+            detail=f"derived delegated_cname_target is invalid ({exc}); specify delegated_cname_target explicitly",
+        ) from exc
 
 
 @router.post("/policies", response_model=PolicyDto, status_code=status.HTTP_201_CREATED)

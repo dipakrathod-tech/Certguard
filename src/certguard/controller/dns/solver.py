@@ -30,6 +30,7 @@ class DnsRecordRef:
 
 _TXT_UNESCAPE_RE = re.compile(r'\\(["\\])')
 _DNS_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+_UNDERSCORE_LABEL_RE = re.compile(r"_[A-Za-z0-9](?:[A-Za-z0-9-]{0,60}[A-Za-z0-9])?")
 
 
 def normalize_dns_name(name: str) -> str:
@@ -49,6 +50,7 @@ def validate_dns_hostname(
     *,
     field_name: str = "DNS name",
     allow_wildcard: bool = False,
+    allow_underscore_labels: bool = False,
 ) -> str:
     """Normalize and validate an RFC 1123 DNS hostname (optionally with one leading wildcard)."""
     if not isinstance(name, str):
@@ -69,7 +71,13 @@ def validate_dns_hostname(
         if not check_name:
             raise DnsConfigError(f"wildcard {field_name} must include a base domain")
     labels = check_name.split(".")
-    if any(not label or len(label) > 63 or not _DNS_LABEL_RE.fullmatch(label) for label in labels):
+    for label in labels:
+        if not label or len(label) > 63:
+            raise DnsConfigError(f"{field_name} contains an invalid DNS label")
+        if _DNS_LABEL_RE.fullmatch(label):
+            continue
+        if allow_underscore_labels and _UNDERSCORE_LABEL_RE.fullmatch(label):
+            continue
         raise DnsConfigError(f"{field_name} contains an invalid DNS label")
     if all(label.isascii() and label.isdigit() for label in labels):
         try:
