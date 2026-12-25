@@ -10,12 +10,12 @@ import {
 
 import { AddServerModal } from "@/components/AddServerModal"
 import { AgentsView } from "@/components/AgentsView"
+import { AuditLogsView } from "@/components/AuditLogsView"
 import { CertificateDetailDrawer } from "@/components/CertificateDetailDrawer"
 import { CertificatesView } from "@/components/CertificatesView"
 import { NewCertificateDialog } from "@/components/NewCertificateDialog"
 import { OverviewView } from "@/components/OverviewView"
 import { ProvidersView } from "@/components/ProvidersView"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { ApiError, api } from "@/lib/api"
 import { type ViewId, useRoute } from "@/lib/router"
 import type {
@@ -333,14 +333,9 @@ export function App() {
               </div>
             )
           ) : (
-            <Card>
-              <CardHeader>
-                <CardTitle>{VIEW_TITLES[view]}</CardTitle>
-              </CardHeader>
-              <CardContent className="text-xs text-[var(--muted-foreground)]">
-                View pending next PR.
-              </CardContent>
-            </Card>
+            <AuditLogsView
+              onOpenInstance={(id) => navigate("certificates", { instanceId: id })}
+            />
           )}
         </main>
       </div>
