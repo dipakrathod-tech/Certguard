@@ -2117,3 +2117,104 @@ async def test_issuance_bumps_deployment_epoch_idempotently_and_across_renewals(
                 .all()
             )
             assert [log.detail_json["deployment_epoch"] for log in logs] == [1, 3]
+
+
+async def test_issuance_stale_generation_does_not_bump_deployment_epoch(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    clock = _MutableClock(now)
+    async with await _init_store(tmp_path) as store:
+        await _seed_instance(store, now=now, identifiers=("example.com",))
+        acme = _FakeAcme(store, clock)
+        solver = _FakeSolver(store, propagate=True)
+        loop = IssuanceLoop(store, acme, solver, caa_resolver=_allow_caa, clock=clock)
+
+        cert_pem = _make_leaf_cert_pem(
+            ("example.com",),
+            serial_number=501,
+            not_before=now - timedelta(minutes=5),
+            not_after=now + timedelta(days=90),
+        )
+        order1_url = "https://acme.test/orders/gen1"
+        cert1_url = "https://acme.test/certs/gen1"
+        st1 = _FakeOrderState(
+            order1_url,
+            ("example.com",),
+            replaces_cert_id=None,
+            expires_at=now + timedelta(days=7),
+        )
+        st1.status = "valid"
+        st1.certificate_url = cert1_url
+        acme.orders[order1_url] = st1
+        acme.certs[cert1_url] = cert_pem
+
+        async with store.write() as session:
+            req1 = (await session.execute(select(CertificateRequest))).scalar_one()
+            session.add(
+                Order(
+                    id="ord-gen1",
+                    request_id=req1.id,
+                    order_url=order1_url,
+                    status="valid",
+                    created_at=now,
+                )
+            )
+
+        real_download = acme.download_certificate
+
+        async def _download_with_gen2_race(certificate_url: str) -> str:
+            pem = await real_download(certificate_url)
+            async with store.write() as session:
+                session.add(
+                    CertificateRequest(
+                        id="req-gen2",
+                        instance_id="inst-1",
+                        generation=2,
+                        csr_pem=_make_csr_pem(("example.com",)),
+                        public_key_spki_sha256="d" * 64,
+                        submitted_by_agent_id="agent-1",
+                        created_at=now + timedelta(seconds=10),
+                    )
+                )
+                await session.flush()
+                session.add(
+                    Order(
+                        id="ord-gen2",
+                        request_id="req-gen2",
+                        order_url="https://acme.test/orders/gen2",
+                        status="valid",
+                        certificate_chain_pem=cert_pem,
+                        created_at=now + timedelta(seconds=10),
+                    )
+                )
+                await session.flush()
+                session.add(
+                    IssuedCert(
+                        id="ic-gen2",
+                        instance_id="inst-1",
+                        order_id="ord-gen2",
+                        cert_id="aki.gen2",
+                        leaf_fingerprint_sha256="e" * 64,
+                        not_after=now + timedelta(days=90),
+                        fullchain_pem=cert_pem,
+                        ca_environment="staging",
+                        created_at=now + timedelta(seconds=10),
+                    )
+                )
+                inst = await session.get(ServerCertificateInstance, "inst-1")
+                assert inst is not None
+                inst.desired_generation = 2
+                inst.observed_generation = 2
+                inst.deployment_epoch = 1
+                inst.last_attempted_epoch = 1
+            return pem
+
+        acme.download_certificate = _download_with_gen2_race  # type: ignore[method-assign]
+
+        tick = await loop.run_once()
+        assert tick.certs_issued == 1
+        async with store.read() as session:
+            inst = await session.get(ServerCertificateInstance, "inst-1")
+            assert inst is not None
+            assert inst.deployment_epoch == 1

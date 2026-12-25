@@ -411,3 +411,324 @@ async def test_desired_state_csr_binding_and_deployment_fencing(tmp_path: Path) 
             assert "deployment_verified" in events
             assert "deployment_report_stale_ignored" in events
             assert "deployment_rejected_validation" in events
+
+
+async def test_sync_validation_rekey_san_duplicate_ext_and_no_reemit(tmp_path: Path) -> None:
+    import hashlib
+    import ipaddress
+
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    async with await _init_store(tmp_path) as store:
+        await _seed_basic(store, now)
+
+        # #26: duplicate SAN extension must return False cleanly instead of crashing.
+        import base64
+
+        def _tlv(tag: int, body: bytes) -> bytes:
+            ln = len(body)
+            enc = bytes([ln]) if ln < 0x80 else bytes([0x80 | ((ln.bit_length() + 7) // 8)]) + ln.to_bytes((ln.bit_length() + 7) // 8, "big")
+            return bytes([tag]) + enc + body
+
+        def _der_len_split(buf: bytes) -> tuple[int, int, int]:
+            tag = buf[0]
+            first = buf[1]
+            if first < 0x80:
+                return tag, 2, 2 + first
+            n = first & 0x7F
+            ln = int.from_bytes(buf[2 : 2 + n], "big")
+            return tag, 2 + n, 2 + n + ln
+
+        key = ec.generate_private_key(ec.SECP256R1())
+        spki = hashlib.sha256(
+            key.public_key().public_bytes(
+                serialization.Encoding.DER,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+        ).hexdigest()
+        base_csr = (
+            x509.CertificateSigningRequestBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "example.com")]))
+            .add_extension(
+                x509.SubjectAlternativeName(
+                    [x509.DNSName("example.com"), x509.DNSName("*.example.com")]
+                ),
+                critical=False,
+            )
+            .sign(key, hashes.SHA256())
+        )
+        # Duplicate the single Extension inside CSR info -> extensionRequest attribute.
+        csr_der = base_csr.public_bytes(serialization.Encoding.DER)
+        _, s_body, s_end = _der_len_split(csr_der)
+        _, i_body, i_end = _der_len_split(csr_der[s_body:s_end])
+        info = csr_der[s_body + i_body : s_body + i_end]
+        # Walk CertificationRequestInfo fields: version, subject, spki, attributes [0].
+        pos = 0
+        for _ in range(3):
+            _, _, end = _der_len_split(info[pos:])
+            pos += end
+        prefix = info[:pos]
+        a_tag, a_body, a_end = _der_len_split(info[pos:])
+        attrs_raw = info[pos + a_body : pos + a_end]
+        _, attr_body, attr_end = _der_len_split(attrs_raw)
+        attr = attrs_raw[attr_body:attr_end]
+        _, _, oid_e = _der_len_split(attr)
+        oid_tlv = attr[:oid_e]
+        _, set_b, set_e = _der_len_split(attr[oid_e:])
+        exts_tlv = attr[oid_e + set_b : oid_e + set_e]
+        _, exts_b, exts_e = _der_len_split(exts_tlv)
+        one_ext = exts_tlv[exts_b:exts_e]
+        new_exts = _tlv(0x30, one_ext + one_ext)
+        new_attr = _tlv(0x30, oid_tlv + _tlv(0x31, new_exts))
+        new_info = _tlv(0x30, prefix + _tlv(a_tag, new_attr))
+        new_sig = key.sign(new_info, ec.ECDSA(hashes.SHA256()))
+        sig_alg_tlv = csr_der[s_body + i_end :]
+        _, _, sa_e = _der_len_split(sig_alg_tlv)
+        sig_alg_only = sig_alg_tlv[:sa_e]
+        dup_der = _tlv(0x30, new_info + sig_alg_only + _tlv(0x03, b"\x00" + new_sig))
+        dup_csr = (
+            "-----BEGIN CERTIFICATE REQUEST-----\n"
+            + base64.encodebytes(dup_der).decode("ascii")
+            + "-----END CERTIFICATE REQUEST-----\n"
+        )
+        assert (
+            await handle_csr_submitted(
+                store,
+                "agent-1",
+                CsrSubmitted(
+                    instance_id="inst-1",
+                    generation=1,
+                    csr_pem=dup_csr,
+                    public_key_spki_sha256=spki,
+                ),
+                now=now,
+            )
+            is False
+        )
+
+        # #28: extra non-DNS SAN entries (IP/URI) must be rejected.
+        mixed_csr = (
+            x509.CertificateSigningRequestBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "example.com")]))
+            .add_extension(
+                x509.SubjectAlternativeName(
+                    [
+                        x509.DNSName("example.com"),
+                        x509.DNSName("*.example.com"),
+                        x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+                        x509.UniformResourceIdentifier("urn:certguard:agent:evil"),
+                    ]
+                ),
+                critical=False,
+            )
+            .sign(key, hashes.SHA256())
+        ).public_bytes(serialization.Encoding.PEM).decode("ascii")
+        assert (
+            await handle_csr_submitted(
+                store,
+                "agent-1",
+                CsrSubmitted(
+                    instance_id="inst-1",
+                    generation=1,
+                    csr_pem=mixed_csr,
+                    public_key_spki_sha256=spki,
+                ),
+                now=now,
+            )
+            is False
+        )
+
+        # #29: valid gen-1 CSR accepted, reused key on gen-2 rejected when policy.rekey=True.
+        csr1_pem, spki1 = _make_csr(("example.com", "*.example.com"))
+        assert (
+            await handle_csr_submitted(
+                store,
+                "agent-1",
+                CsrSubmitted(
+                    instance_id="inst-1",
+                    generation=1,
+                    csr_pem=csr1_pem,
+                    public_key_spki_sha256=spki1,
+                ),
+                now=now,
+            )
+            is True
+        )
+        async with store.write() as session:
+            inst = await session.get(ServerCertificateInstance, "inst-1")
+            assert inst is not None
+            inst.desired_generation = 2
+        assert (
+            await handle_csr_submitted(
+                store,
+                "agent-1",
+                CsrSubmitted(
+                    instance_id="inst-1",
+                    generation=2,
+                    csr_pem=csr1_pem,
+                    public_key_spki_sha256=spki1,
+                ),
+                now=now,
+            )
+            is False
+        )
+
+        # #27 & #25: forged verified report rejected, rolled_back doesn't overwrite observed,
+        # and failed epoch does not re-emit DeployDirective until deployment_epoch bumps.
+        cert_pem, cert_fp, not_after = _fake_cert_pem(("example.com", "*.example.com"))
+        async with store.write() as session:
+            req = (await session.execute(select(CertificateRequest))).scalar_one()
+            session.add(
+                Order(
+                    id="ord-v",
+                    request_id=req.id,
+                    order_url="https://ca.test/ord/v",
+                    status="valid",
+                    certificate_chain_pem=cert_pem,
+                    created_at=now,
+                )
+            )
+            await session.flush()
+            session.add(
+                IssuedCert(
+                    id="ic-v",
+                    instance_id="inst-1",
+                    order_id="ord-v",
+                    cert_id="aki.v",
+                    leaf_fingerprint_sha256=cert_fp,
+                    not_after=not_after,
+                    fullchain_pem=cert_pem,
+                    ca_environment="staging",
+                    created_at=now,
+                )
+            )
+            inst = await session.get(ServerCertificateInstance, "inst-1")
+            assert inst is not None
+            inst.desired_generation = 1
+            inst.deployment_epoch = 1
+
+        assert (
+            await handle_deployment_reported(
+                store,
+                "agent-1",
+                DeploymentReported(
+                    instance_id="inst-1",
+                    generation=999,
+                    deployment_epoch=1,
+                    outcome="verified",
+                    observed_revision="fake-rev-999",
+                    served_fingerprint_sha256="0" * 64,
+                    cert_not_after=not_after,
+                ),
+                now=now,
+            )
+            is False
+        )
+        assert (
+            await handle_deployment_reported(
+                store,
+                "agent-1",
+                DeploymentReported(
+                    instance_id="inst-1",
+                    generation=1,
+                    deployment_epoch=1,
+                    outcome="rolled_back",
+                    observed_revision="bogus-rev",
+                    served_fingerprint_sha256="a" * 64,
+                    logs="reload failed",
+                ),
+                now=now,
+            )
+            is True
+        )
+        async with store.read() as session:
+            inst = await session.get(ServerCertificateInstance, "inst-1")
+            assert inst is not None
+            assert inst.observed_revision is None
+            assert inst.observed_fingerprint_sha256 is None
+        snap_after_fail = await compute_desired_state(store, "agent-1")
+        assert snap_after_fail.instances == ()
+
+        # Same-generation verified report with wrong revision or wrong fingerprint rejected.
+        valid_rev = f"gen-1-{cert_fp[:12]}"
+        async with store.write() as session:
+            inst = await session.get(ServerCertificateInstance, "inst-1")
+            assert inst is not None
+            inst.deployment_epoch = 2
+        assert (
+            await handle_deployment_reported(
+                store,
+                "agent-1",
+                DeploymentReported(
+                    instance_id="inst-1",
+                    generation=1,
+                    deployment_epoch=2,
+                    outcome="verified",
+                    observed_revision="gen-1-wrongrev",
+                    served_fingerprint_sha256=cert_fp,
+                    cert_not_after=not_after,
+                ),
+                now=now,
+            )
+            is False
+        )
+        assert (
+            await handle_deployment_reported(
+                store,
+                "agent-1",
+                DeploymentReported(
+                    instance_id="inst-1",
+                    generation=1,
+                    deployment_epoch=2,
+                    outcome="verified",
+                    observed_revision=valid_rev,
+                    served_fingerprint_sha256="b" * 64,
+                    cert_not_after=not_after,
+                ),
+                now=now,
+            )
+            is False
+        )
+        # Valid verified sets non-null observed fields; later rolled_back preserves them.
+        assert (
+            await handle_deployment_reported(
+                store,
+                "agent-1",
+                DeploymentReported(
+                    instance_id="inst-1",
+                    generation=1,
+                    deployment_epoch=2,
+                    outcome="verified",
+                    observed_revision=valid_rev,
+                    served_fingerprint_sha256=cert_fp,
+                    cert_not_after=not_after,
+                ),
+                now=now,
+            )
+            is True
+        )
+        async with store.write() as session:
+            inst = await session.get(ServerCertificateInstance, "inst-1")
+            assert inst is not None
+            inst.deployment_epoch = 3
+        assert (
+            await handle_deployment_reported(
+                store,
+                "agent-1",
+                DeploymentReported(
+                    instance_id="inst-1",
+                    generation=1,
+                    deployment_epoch=3,
+                    outcome="rolled_back",
+                    observed_revision="bogus-rollback-rev",
+                    served_fingerprint_sha256="f" * 64,
+                    logs="rollback",
+                ),
+                now=now,
+            )
+            is True
+        )
+        async with store.read() as session:
+            inst = await session.get(ServerCertificateInstance, "inst-1")
+            assert inst is not None
+            assert inst.observed_revision == valid_rev
+            assert inst.observed_fingerprint_sha256 == cert_fp

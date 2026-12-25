@@ -10,9 +10,11 @@ from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from certguard.controller.acme.ratelimit import normalize_identifiers
 from certguard.controller.db.models import (
+    Agent,
     AuditLog,
     CertificatePolicy,
     CertificateRequest,
@@ -102,9 +104,14 @@ def _validate_csr_against_policy(
 
     try:
         san = csr.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
-        csr_dns = san.get_values_for_type(x509.DNSName)
     except x509.ExtensionNotFound:
         return "CSR is missing SubjectAlternativeName extension"
+    except x509.DuplicateExtension:
+        return "CSR contains duplicate SubjectAlternativeName extension"
+
+    if any(not isinstance(entry, x509.DNSName) for entry in san):
+        return "CSR SAN contains unsupported non-DNS entries"
+    csr_dns = san.get_values_for_type(x509.DNSName)
 
     if not csr_dns:
         return "CSR SAN contains no DNS names"
@@ -115,69 +122,70 @@ def _validate_csr_against_policy(
     return None
 
 
-async def compute_desired_state(store: Store, agent_id: str) -> DesiredAgentState:
-    """Project DesiredAgentState for agent_id using batched read queries."""
-    async with store.read() as session:
-        instances = list(
-            (
-                await session.execute(
-                    select(ServerCertificateInstance)
-                    .where(ServerCertificateInstance.agent_id == agent_id)
-                    .order_by(ServerCertificateInstance.id.asc())
-                )
-            )
-            .scalars()
-            .all()
-        )
-        if not instances:
-            return DesiredAgentState(instances=())
-
-        instance_ids = [inst.id for inst in instances]
-        policy_ids = list({inst.policy_id for inst in instances})
-
-        policies = {
-            pol.id: pol
-            for pol in (
-                await session.execute(
-                    select(CertificatePolicy).where(CertificatePolicy.id.in_(policy_ids))
-                )
-            )
-            .scalars()
-            .all()
-        }
-
-        request_keys = {
-            (row[0], row[1])
-            for row in (
-                await session.execute(
-                    select(
-                        CertificateRequest.instance_id,
-                        CertificateRequest.generation,
-                    ).where(CertificateRequest.instance_id.in_(instance_ids))
-                )
-            ).all()
-        }
-
-        latest_certs: dict[str, tuple[IssuedCert, int]] = {}
-        cert_rows = (
+async def _compute_desired_state_in_session(
+    session: AsyncSession,
+    agent_id: str,
+) -> DesiredAgentState:
+    instances = list(
+        (
             await session.execute(
-                select(IssuedCert, CertificateRequest.generation)
-                .join(Order, IssuedCert.order_id == Order.id)
-                .join(
-                    CertificateRequest,
-                    Order.request_id == CertificateRequest.id,
-                )
-                .where(IssuedCert.instance_id.in_(instance_ids))
-                .order_by(
-                    CertificateRequest.generation.desc(),
-                    IssuedCert.created_at.desc(),
-                    IssuedCert.id.desc(),
-                )
+                select(ServerCertificateInstance)
+                .where(ServerCertificateInstance.agent_id == agent_id)
+                .order_by(ServerCertificateInstance.id.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not instances:
+        return DesiredAgentState(instances=())
+
+    instance_ids = [inst.id for inst in instances]
+    policy_ids = list({inst.policy_id for inst in instances})
+
+    policies = {
+        pol.id: pol
+        for pol in (
+            await session.execute(
+                select(CertificatePolicy).where(CertificatePolicy.id.in_(policy_ids))
+            )
+        )
+        .scalars()
+        .all()
+    }
+
+    request_keys = {
+        (row[0], row[1])
+        for row in (
+            await session.execute(
+                select(
+                    CertificateRequest.instance_id,
+                    CertificateRequest.generation,
+                ).where(CertificateRequest.instance_id.in_(instance_ids))
             )
         ).all()
-        for cert, req_gen in cert_rows:
-            if cert.instance_id not in latest_certs:
-                latest_certs[cert.instance_id] = (cert, int(req_gen))
+    }
+
+    latest_certs: dict[str, tuple[IssuedCert, int]] = {}
+    cert_rows = (
+        await session.execute(
+            select(IssuedCert, CertificateRequest.generation)
+            .join(Order, IssuedCert.order_id == Order.id)
+            .join(
+                CertificateRequest,
+                Order.request_id == CertificateRequest.id,
+            )
+            .where(IssuedCert.instance_id.in_(instance_ids))
+            .order_by(
+                CertificateRequest.generation.desc(),
+                IssuedCert.created_at.desc(),
+                IssuedCert.id.desc(),
+            )
+        )
+    ).all()
+    for cert, req_gen in cert_rows:
+        if cert.instance_id not in latest_certs:
+            latest_certs[cert.instance_id] = (cert, int(req_gen))
 
     desired_instances: list[InstanceDesiredState] = []
     for inst in instances:
@@ -201,10 +209,7 @@ async def compute_desired_state(store: Store, agent_id: str) -> DesiredAgentStat
         latest_entry = latest_certs.get(inst.id)
         if latest_entry is not None and inst.deployment_epoch >= 1:
             cert, issued_gen = latest_entry
-            needs_deploy = (
-                issued_gen > inst.observed_generation
-                or inst.deployment_epoch > inst.last_attempted_epoch
-            )
+            needs_deploy = inst.deployment_epoch > inst.last_attempted_epoch
             if needs_deploy:
                 deploy_directive = DeployDirective(
                     generation=issued_gen,
@@ -231,6 +236,32 @@ async def compute_desired_state(store: Store, agent_id: str) -> DesiredAgentStat
     )
 
 
+async def compute_desired_state(store: Store, agent_id: str) -> DesiredAgentState:
+    """Project DesiredAgentState for agent_id using batched read queries."""
+    async with store.read() as session:
+        agent = await session.get(Agent, agent_id)
+        if agent is None or agent.revoked_at is not None:
+            return DesiredAgentState(instances=())
+        return await _compute_desired_state_in_session(session, agent_id)
+
+
+async def read_active_desired_state(
+    store: Store,
+    agent_id: str,
+    expected_fingerprint: str,
+) -> DesiredAgentState | None:
+    """Return DesiredAgentState in one read transaction if agent matches active fingerprint."""
+    async with store.read() as session:
+        agent = await session.get(Agent, agent_id)
+        if (
+            agent is None
+            or agent.revoked_at is not None
+            or agent.mtls_fingerprint != expected_fingerprint
+        ):
+            return None
+        return await _compute_desired_state_in_session(session, agent_id)
+
+
 async def handle_csr_submitted(
     store: Store,
     agent_id: str,
@@ -245,6 +276,23 @@ async def handle_csr_submitted(
     accepted = False
 
     async with store.write() as session:
+        agent = await session.get(Agent, agent_id)
+        if agent is None or agent.revoked_at is not None:
+            session.add(
+                _audit(
+                    actor=actor,
+                    entity_type="server_certificate_instance",
+                    entity_id=msg.instance_id,
+                    event_type="csr_rejected_unauthorized",
+                    detail={
+                        "generation": msg.generation,
+                        "reason": "submitting agent is unknown or revoked",
+                    },
+                    now=ts,
+                )
+            )
+            return False
+
         instance = await session.get(ServerCertificateInstance, msg.instance_id)
         if instance is None or instance.agent_id != agent_id:
             session.add(
@@ -313,6 +361,20 @@ async def handle_csr_submitted(
             return False
 
         error = _validate_csr_against_policy(msg, policy)
+        if error is None and policy.rekey:
+            reused = (
+                await session.execute(
+                    select(CertificateRequest.id)
+                    .where(
+                        CertificateRequest.instance_id == instance.id,
+                        CertificateRequest.generation < msg.generation,
+                        CertificateRequest.public_key_spki_sha256 == msg.public_key_spki_sha256,
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if reused is not None:
+                error = "policy requires rekey; public key was already used in a previous generation"
         if error is not None:
             session.add(
                 _audit(
@@ -374,6 +436,24 @@ async def handle_deployment_reported(
     actor = f"{_AUDIT_ACTOR_PREFIX}{agent_id}"
 
     async with store.write() as session:
+        agent = await session.get(Agent, agent_id)
+        if agent is None or agent.revoked_at is not None:
+            session.add(
+                _audit(
+                    actor=actor,
+                    entity_type="server_certificate_instance",
+                    entity_id=msg.instance_id,
+                    event_type="deployment_report_rejected_unauthorized",
+                    detail={
+                        "deployment_epoch": msg.deployment_epoch,
+                        "outcome": msg.outcome,
+                        "reason": "submitting agent is unknown or revoked",
+                    },
+                    now=ts,
+                )
+            )
+            return False
+
         instance = await session.get(ServerCertificateInstance, msg.instance_id)
         if instance is None or instance.agent_id != agent_id:
             session.add(
@@ -443,19 +523,54 @@ async def handle_deployment_reported(
             )
             return False
 
-        instance.last_attempted_epoch = msg.deployment_epoch
         if msg.outcome == "verified":
+            matched_cert = (
+                await session.execute(
+                    select(IssuedCert)
+                    .join(Order, IssuedCert.order_id == Order.id)
+                    .join(CertificateRequest, Order.request_id == CertificateRequest.id)
+                    .where(
+                        IssuedCert.instance_id == instance.id,
+                        CertificateRequest.generation == msg.generation,
+                    )
+                    .order_by(IssuedCert.created_at.desc(), IssuedCert.id.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            expected_revision = (
+                _derive_revision(msg.generation, matched_cert.leaf_fingerprint_sha256)
+                if matched_cert is not None
+                else None
+            )
+            if (
+                matched_cert is None
+                or msg.observed_revision != expected_revision
+                or msg.served_fingerprint_sha256 != matched_cert.leaf_fingerprint_sha256
+            ):
+                session.add(
+                    _audit(
+                        actor=actor,
+                        entity_type="server_certificate_instance",
+                        entity_id=instance.id,
+                        event_type="deployment_report_rejected_invalid",
+                        detail={
+                            "generation": msg.generation,
+                            "deployment_epoch": msg.deployment_epoch,
+                            "observed_revision": msg.observed_revision,
+                            "served_fingerprint_sha256": msg.served_fingerprint_sha256,
+                        },
+                        now=ts,
+                    )
+                )
+                return False
+            instance.last_attempted_epoch = msg.deployment_epoch
             instance.observed_generation = msg.generation
             instance.observed_revision = msg.observed_revision
             instance.observed_fingerprint_sha256 = msg.served_fingerprint_sha256
             instance.last_error = None
         else:
+            instance.last_attempted_epoch = msg.deployment_epoch
             instance.last_error = msg.logs or msg.outcome
-            if msg.outcome == "rolled_back":
-                if msg.observed_revision is not None:
-                    instance.observed_revision = msg.observed_revision
-                if msg.served_fingerprint_sha256 is not None:
-                    instance.observed_fingerprint_sha256 = msg.served_fingerprint_sha256
 
         session.add(
             _audit(
