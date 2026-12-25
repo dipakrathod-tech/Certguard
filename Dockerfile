@@ -29,7 +29,7 @@ COPY --from=uv /uv /bin/uv
 
 WORKDIR /app
 
-COPY pyproject.toml uv.lock README.md .python-version ./
+COPY pyproject.toml uv.lock README.md LICENSE .python-version ./
 RUN uv sync --locked --no-dev --no-install-project
 
 COPY src ./src
