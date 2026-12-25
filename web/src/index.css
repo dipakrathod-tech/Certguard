@@ -12,7 +12,6 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
-/* Locked style: Restrained Technical Neobrutalism */
 :root,
 [data-theme="neobrutalism"] {
   color-scheme: light;
@@ -51,7 +50,6 @@
   --radius-control: 2px;
   --radius-pill: 2px;
 
-  /* Hard 3px offset shadow strictly on buttons and drawer */
   --shadow-button: 3px 3px 0px #111111;
   --shadow-drawer: -3px 0px 0px #111111;
   --press-offset: 2px;
