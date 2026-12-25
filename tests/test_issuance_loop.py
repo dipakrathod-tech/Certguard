@@ -2355,3 +2355,149 @@ async def test_dns_cleanup_failed_emits_on_failure_callback(tmp_path: Path) -> N
         assert "dns_cleanup_failed" in failures
 
 
+async def test_issuance_loop_throttles_repeat_failure_webhooks_and_wraps_label_too_long(
+    tmp_path: Path,
+) -> None:
+    from certguard.controller.dns.cloudflare import CloudflareDnsSolver
+    from certguard.controller.dns.solver import DnsSolverError
+
+    solver_long = CloudflareDnsSolver("tok", zone_id="z1", nameservers=["127.0.0.1"])
+    try:
+        with pytest.raises(DnsSolverError):
+            await solver_long._default_txt_lookup(f"{'a' * 70}.acme-verify.net")
+    finally:
+        await solver_long.aclose()
+
+    now = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    clock = _MutableClock(now)
+    webhook_counts: dict[str, int] = {}
+
+    async def _on_failure(event_type: str, _summary: str, _detail: dict[str, object]) -> None:
+        webhook_counts[event_type] = webhook_counts.get(event_type, 0) + 1
+
+    async with await _init_store(tmp_path) as store:
+        await _seed_instance(
+            store,
+            instance_id="i-clean",
+            policy_id="p-clean",
+            request_id="r-clean",
+            now=now,
+            identifiers=("clean.example.com",),
+        )
+        await _seed_instance(
+            store,
+            instance_id="i-rl",
+            policy_id="p-rl",
+            request_id="r-rl",
+            now=now,
+            identifiers=("rl.example.com",),
+        )
+        await _seed_instance(
+            store,
+            instance_id="i-rec",
+            policy_id="p-rec",
+            request_id="r-rec",
+            now=now,
+            identifiers=("rec.example.com",),
+        )
+        async with store.write() as session:
+            session.add(
+                Order(
+                    id="ord-clean",
+                    request_id="r-clean",
+                    order_url="https://acme.test/order/clean",
+                    status="invalid",
+                    created_at=now,
+                )
+            )
+            await session.flush()
+            session.add(
+                Challenge(
+                    id="ch-clean",
+                    order_id="ord-clean",
+                    identifier="clean.example.com",
+                    challenge_type="dns-01",
+                    token="tok-clean",
+                    dns_record_name="verify.example.net",
+                    dns_record_value="txt-val",
+                    dns_zone_id="z1",
+                    dns_record_id="r1",
+                    status="invalid",
+                    created_at=now,
+                )
+            )
+            rl_hash = compute_identifiers_hash(("rl.example.com",))
+            for idx in range(5):
+                session.add(
+                    RateLimitBucket(
+                        id=f"rl-b-{idx}",
+                        identifiers_hash=rl_hash,
+                        ca_environment="production",
+                        issued_at=now - timedelta(hours=idx + 1),
+                        order_id=f"old-{idx}",
+                        request_id=f"old-req-{idx}",
+                    )
+                )
+            session.add(
+                Order(
+                    id="ord-rec",
+                    request_id="r-rec",
+                    order_url="https://acme.test/order/rec",
+                    status="pending",
+                    created_at=now,
+                )
+            )
+
+        class _FlakySolver(_FakeSolver):
+            async def present(self, record_name: str, record_value: str) -> DnsRecordRef:
+                raise DnsApiError("403 Invalid token")
+
+            async def cleanup(self, ref: DnsRecordRef) -> None:
+                raise DnsApiError("cloudflare 500")
+
+        acme = _FakeAcme(store, clock)
+        acme.seed_order(
+            "https://acme.test/order/rec",
+            AcmeOrder(
+                order_url="https://acme.test/order/rec",
+                status="pending",
+                identifiers=("rec.example.com",),
+                authorizations=("https://acme.test/authz/rec",),
+                finalize_url="https://acme.test/finalize/rec",
+            ),
+            (
+                AcmeChallenge(
+                    identifier="rec.example.com",
+                    wildcard=False,
+                    authorization_url="https://acme.test/authz/rec",
+                    authorization_status="pending",
+                    challenge_url="https://acme.test/chall/rec",
+                    challenge_type="dns-01",
+                    token="tok-rec",
+                    dns_record_name="_acme-challenge.rec.example.com",
+                    dns_record_value="txt-rec",
+                    status="pending",
+                ),
+            ),
+        )
+        solver = _FlakySolver(store, propagate=False)
+        loop = IssuanceLoop(
+            store,
+            acme,
+            solver,
+            caa_resolver=_allow_caa,
+            clock=clock,
+            on_failure=_on_failure,
+        )
+        for _ in range(3):
+            await loop.run_once()
+            clock.advance(timedelta(seconds=5))
+
+        assert webhook_counts == {
+            "dns_cleanup_failed": 1,
+            "order_invalid": 1,
+            "rate_limit_blocked": 1,
+            "reconciliation_failed": 1,
+        }
+
+

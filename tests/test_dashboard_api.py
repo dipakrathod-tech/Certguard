@@ -636,6 +636,92 @@ async def test_provider_defaults_apply_to_policy_and_atomic_creation(tmp_path: P
             assert combo.status_code == 201
             assert combo.json()["caa_check_enabled"] is False
             assert combo.json()["delegated_cname_target"] == "web-example-com.acme-verify.net"
+
+            for bad_pol in (
+                {"identifiers": ["-bad.com"], "ca_environment": "production", "delegated_cname_target": "verify.acme.net"},
+                {"identifiers": ["foo bar"], "ca_environment": "production", "delegated_cname_target": "verify.acme.net"},
+                {"identifiers": ["https://evil.com/path"], "ca_environment": "production", "delegated_cname_target": "verify.acme.net"},
+                {"identifiers": ["ok.example.com"], "ca_environment": "production", "delegated_cname_target": "https://acme.net/foo?bar=1"},
+                {"identifiers": ["ok.example.com"], "ca_environment": "production", "delegated_cname_target": f"{'a' * 64}.acme-verify.net"},
+            ):
+                bad_res = await client.post("/api/policies", json=bad_pol)
+                assert bad_res.status_code == 422, f"{bad_pol!r} -> {bad_res.status_code}: {bad_res.text}"
+
+            multi_uncovered = await client.post(
+                "/api/policies",
+                json={"identifiers": ["aaa.example.com", "other.org"], "ca_environment": "production"},
+            )
+            assert multi_uncovered.status_code == 400
+
+            long_domain = "payments-gateway-staging.us-east-1.internal-services.example.com"
+            long_pol = await client.post(
+                "/api/policies",
+                json={"identifiers": [long_domain], "ca_environment": "production"},
+            )
+            assert long_pol.status_code == 201
+            assert all(len(label) <= 63 for label in long_pol.json()["delegated_cname_target"].split("."))
+
+            async with store.write() as session:
+                inst_id = combo.json()["id"]
+                session.add(
+                    AuditLog(
+                        id="ff" * 16,
+                        actor="controller:sync",
+                        entity_type="server_certificate_instance",
+                        entity_id=inst_id,
+                        event_type="deployment_rolled_back",
+                        detail_json={"deployment_epoch": 1, "generation": 1},
+                        created_at=now,
+                    )
+                )
+                session.add(
+                    AuditLog(
+                        id="00" * 16,
+                        actor="controller:sync",
+                        entity_type="server_certificate_instance",
+                        entity_id=inst_id,
+                        event_type="deployment_verified",
+                        detail_json={"deployment_epoch": 2, "generation": 1},
+                        created_at=now,
+                    )
+                )
+                session.add(
+                    CertificateRequest(
+                        id="req-tie",
+                        instance_id=inst_id,
+                        generation=1,
+                        csr_pem="-----BEGIN CERTIFICATE REQUEST-----\nAAA\n-----END CERTIFICATE REQUEST-----\n",
+                        public_key_spki_sha256="b" * 64,
+                        submitted_by_agent_id="ag-1",
+                        created_at=now,
+                    )
+                )
+                session.add(
+                    AuditLog(
+                        id="zz" * 16,
+                        actor="controller:sync",
+                        entity_type="server_certificate_instance",
+                        entity_id=inst_id,
+                        event_type="csr_accepted",
+                        detail_json={"request_id": "req-tie"},
+                        created_at=now,
+                    )
+                )
+                session.add(
+                    AuditLog(
+                        id="aa" * 16,
+                        actor="controller:issuance",
+                        entity_type="server_certificate_instance",
+                        entity_id=inst_id,
+                        event_type="rate_limit_blocked",
+                        detail_json={"request_id": "req-tie"},
+                        created_at=now,
+                    )
+                )
+            detail_tie = await client.get(f"/api/certificates/{combo.json()['id']}")
+            assert detail_tie.status_code == 200
+            assert detail_tie.json()["deployment_outcome"] == "verified"
+            assert detail_tie.json()["issuance_status"] == "rate_limited"
     finally:
         await store.dispose()
 
