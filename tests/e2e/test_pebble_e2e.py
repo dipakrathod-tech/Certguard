@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
+import signal
 import ssl
+import subprocess
 import sys
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -13,6 +16,8 @@ from typing import Any
 import httpx
 import pytest
 import websockets
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from sqlalchemy import func, select
 
 from certguard.agent.client import (
@@ -30,8 +35,13 @@ from certguard.controller.acme.rfc8555 import Rfc8555Client
 from certguard.controller.agents.hub import create_join_token, revoke_agent
 from certguard.controller.agents.sync import handle_deployment_reported
 from certguard.controller.app import build_uvicorn_server, create_app
-from certguard.controller.config import ControllerConfig, load_or_create_agent_ca
-from certguard.controller.crypto import SecretBox
+from certguard.controller.config import (
+    _ACME_ACCOUNT_CONTEXT,
+    _AGENT_CA_CONTEXT,
+    ControllerConfig,
+    load_or_create_agent_ca,
+)
+from certguard.controller.crypto import DecryptionError, SecretBox
 from certguard.controller.db.models import (
     AuditLog,
     Base,
@@ -930,3 +940,179 @@ async def test_pebble_enroll_pinning_replay_reenroll_and_revocation(tmp_path: Pa
             await wait_until(lambda: ident.agent_id not in stack["app"].state.hub.connected_agent_ids(), timeout=2.0)
     finally:
         await _teardown_stack(stack)
+
+
+async def test_pebble_controller_cli_acme_ari_startup_and_restart_reuse(
+    tmp_path: Path,
+) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    db_path = tmp_path / "cli-pebble.db"
+    db_url = f"sqlite+aiosqlite:///{db_path}"
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+
+    alembic_bin = str(Path(sys.executable).with_name("alembic"))
+    certguard_bin = str(Path(sys.executable).with_name("certguard"))
+    migrate_env = {**os.environ, "DATABASE_URL": db_url}
+    migrate_proc = await asyncio.create_subprocess_exec(
+        alembic_bin,
+        "-c",
+        str(repo_root / "alembic.ini"),
+        "upgrade",
+        "head",
+        cwd=repo_root,
+        env=migrate_env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    migrate_stdout, migrate_stderr = await asyncio.wait_for(
+        migrate_proc.communicate(),
+        timeout=30.0,
+    )
+    assert migrate_proc.returncode == 0, (
+        f"alembic upgrade head failed ({migrate_proc.returncode}):\n"
+        f"{migrate_stdout.decode('utf-8', errors='replace')}\n"
+        f"{migrate_stderr.decode('utf-8', errors='replace')}"
+    )
+
+    ca_pem, srv_cert, srv_key, _ = generate_controller_tls(("localhost", "127.0.0.1"))
+    srv_cert_path = tmp_path / "ctrl.pem"
+    srv_key_path = tmp_path / "ctrl.key"
+    srv_cert_path.write_bytes(srv_cert)
+    srv_key_path.write_bytes(srv_key)
+
+    pebble_wfe_pem = await fetch_pebble_wfe_ca_pem()
+    pebble_ca_path = tmp_path / "pebble-wfe-ca.pem"
+    pebble_ca_path.write_bytes(pebble_wfe_pem)
+
+    raw_master_key = os.urandom(32)
+    master_key_b64 = base64.urlsafe_b64encode(raw_master_key).decode("ascii")
+    secret_box = SecretBox({"k1": raw_master_key}, "k1")
+
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("CERTGUARD_") and k != "DATABASE_URL"
+    }
+    base_env.update(
+        {
+            "DATABASE_URL": db_url,
+            "CERTGUARD_DATA_DIR": str(data_dir),
+            "CERTGUARD_HOST": "127.0.0.1",
+            "CERTGUARD_TLS_CERT_PATH": str(srv_cert_path),
+            "CERTGUARD_TLS_KEY_PATH": str(srv_key_path),
+            "CERTGUARD_MASTER_KEY": master_key_b64,
+            "CERTGUARD_MASTER_KEY_ID": "k1",
+            "CERTGUARD_ACME_DIRECTORY_URL": PEBBLE_DIRECTORY_URL,
+            "CERTGUARD_ACME_SSL_CA_PATH": str(pebble_ca_path),
+            "CERTGUARD_ACME_CONTACT_EMAILS": "ops@example.test",
+        }
+    )
+
+    refused_proc = await asyncio.create_subprocess_exec(
+        certguard_bin,
+        "controller",
+        env={**base_env, "CERTGUARD_PORT": str(free_port())},
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, refused_stderr = await asyncio.wait_for(refused_proc.communicate(), timeout=15.0)
+    assert refused_proc.returncode != 0
+    assert "CERTGUARD_ACME_TOS_AGREED" in refused_stderr.decode("utf-8", errors="replace")
+
+    trust_ctx = ssl.create_default_context(cadata=ca_pem.decode("ascii"))
+    key_env_path = data_dir / "acme-account.key.enc"
+    meta_path = data_dir / "acme-account.json"
+
+    async def _wait_healthy(proc: asyncio.subprocess.Process, base_url: str, log_path: Path) -> None:
+        async with httpx.AsyncClient(verify=trust_ctx, timeout=2.0) as client:
+            async def _is_up() -> bool:
+                if proc.returncode is not None:
+                    raise AssertionError(
+                        f"certguard controller exited early with code {proc.returncode}:\n"
+                        f"{log_path.read_text(encoding='utf-8', errors='replace')}"
+                    )
+                with suppress(httpx.HTTPError):
+                    resp = await client.get(f"{base_url}/api/health")
+                    return resp.status_code == 200
+                return False
+
+            await wait_until(_is_up, timeout=15.0)
+
+    async def _terminate_cleanly(proc: asyncio.subprocess.Process) -> None:
+        if proc.returncode is None:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=10.0)
+            except TimeoutError:
+                proc.kill()
+                await proc.wait()
+                raise
+
+    port1 = free_port()
+    url1 = f"https://localhost:{port1}"
+    log1 = tmp_path / "controller-1.log"
+    run_env = {**base_env, "CERTGUARD_ACME_TOS_AGREED": "1", "CERTGUARD_PORT": str(port1)}
+    with log1.open("wb") as log1_fh:
+        proc1 = await asyncio.create_subprocess_exec(
+            certguard_bin,
+            "controller",
+            env=run_env,
+            stdout=log1_fh,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            await _wait_healthy(proc1, url1, log1)
+            async with httpx.AsyncClient(verify=trust_ctx, timeout=5.0) as client:
+                prov = await client.get(f"{url1}/api/providers")
+                assert prov.status_code == 200
+                prov_body = prov.json()
+                assert prov_body["acme_configured"] is True
+                assert prov_body["acme_directory_url"] == PEBBLE_DIRECTORY_URL
+        finally:
+            await _terminate_cleanly(proc1)
+    assert proc1.returncode in (0, -signal.SIGTERM)
+
+    assert key_env_path.is_file()
+    assert (key_env_path.stat().st_mode & 0o777) == 0o600
+    raw_envelope_bytes = key_env_path.read_bytes()
+    envelope_text = raw_envelope_bytes.decode("ascii").strip()
+    decrypted_key_pem = secret_box.decrypt(envelope_text, context=_ACME_ACCOUNT_CONTEXT)
+    parsed_key = serialization.load_pem_private_key(decrypted_key_pem, password=None)
+    assert isinstance(parsed_key, ec.EllipticCurvePrivateKey)
+    assert isinstance(parsed_key.curve, ec.SECP256R1)
+    with pytest.raises(DecryptionError):
+        secret_box.decrypt(envelope_text, context=_AGENT_CA_CONTEXT)
+
+    assert meta_path.is_file()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["directory_url"] == PEBBLE_DIRECTORY_URL
+    first_account_url = meta["account_url"]
+    assert isinstance(first_account_url, str) and first_account_url.startswith("https://")
+
+    port2 = free_port()
+    url2 = f"https://localhost:{port2}"
+    log2 = tmp_path / "controller-2.log"
+    restart_env = {**base_env, "CERTGUARD_ACME_TOS_AGREED": "1", "CERTGUARD_PORT": str(port2)}
+    with log2.open("wb") as log2_fh:
+        proc2 = await asyncio.create_subprocess_exec(
+            certguard_bin,
+            "controller",
+            env=restart_env,
+            stdout=log2_fh,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            await _wait_healthy(proc2, url2, log2)
+            async with httpx.AsyncClient(verify=trust_ctx, timeout=5.0) as client:
+                prov2 = await client.get(f"{url2}/api/providers")
+                assert prov2.status_code == 200
+                prov2_body = prov2.json()
+                assert prov2_body["acme_configured"] is True
+                assert prov2_body["acme_directory_url"] == PEBBLE_DIRECTORY_URL
+        finally:
+            await _terminate_cleanly(proc2)
+    assert proc2.returncode in (0, -signal.SIGTERM)
+
+    assert key_env_path.read_bytes() == raw_envelope_bytes
+    assert json.loads(meta_path.read_text(encoding="utf-8"))["account_url"] == first_account_url
