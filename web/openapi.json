@@ -1758,15 +1758,28 @@
             "type": "string"
           },
           "caa_check_enabled": {
-            "default": true,
-            "title": "Caa Check Enabled",
-            "type": "boolean"
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Caa Check Enabled"
           },
           "delegated_cname_target": {
-            "maxLength": 255,
-            "minLength": 1,
-            "title": "Delegated Cname Target",
-            "type": "string"
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delegated Cname Target"
           },
           "identifiers": {
             "items": {
@@ -1793,8 +1806,7 @@
         },
         "required": [
           "identifiers",
-          "ca_environment",
-          "delegated_cname_target"
+          "ca_environment"
         ],
         "title": "PolicyCreateRequest",
         "type": "object"

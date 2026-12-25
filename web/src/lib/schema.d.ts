@@ -290,8 +290,8 @@ export interface OverviewResponse {
 
 export interface PolicyCreateRequest {
   ca_environment: string
-  caa_check_enabled?: boolean
-  delegated_cname_target: string
+  caa_check_enabled?: boolean | null
+  delegated_cname_target?: string | null
   identifiers: string[]
   key_algorithm?: "ecdsa-p256" | "rsa-2048"
   rekey?: boolean

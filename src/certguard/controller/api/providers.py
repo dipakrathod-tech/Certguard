@@ -10,7 +10,11 @@ from certguard.controller.config import ControllerConfig
 from certguard.controller.crypto import SecretBox, SecretBoxError
 from certguard.controller.db.models import AuditLog, ControllerSettings, utc_now
 from certguard.controller.db.store import Store
-from certguard.controller.dns.caa import CaaLookupError, check_caa_preflight
+from certguard.controller.dns.caa import (
+    CaaInvalidInputError,
+    CaaLookupError,
+    check_caa_preflight,
+)
 from certguard.controller.dns.cloudflare import CloudflareDnsSolver
 from certguard.controller.dns.solver import DnsConfigError, normalize_dns_name
 from certguard.controller.loops.issuance import IssuanceLoop
@@ -321,6 +325,11 @@ async def run_caa_check(payload: CaaCheckRequest, request: Request) -> CaaCheckR
             expected_account_uri=payload.expected_account_uri,
             resolver=resolver,
         )
+    except CaaInvalidInputError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
     except CaaLookupError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

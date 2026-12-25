@@ -1,13 +1,23 @@
 from __future__ import annotations
 
+import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+from sqlalchemy.exc import OperationalError, ProgrammingError
+
+from certguard.controller.crypto import SecretBox, SecretBoxError
+from certguard.controller.db.models import ControllerSettings
+from certguard.controller.db.store import Store
+
+logger = logging.getLogger(__name__)
 
 WEBHOOK_URL_CONTEXT = b"certguard:notify:webhook-url"
+FailureAlertCallback = Callable[[str, str, dict[str, Any]], Awaitable[None]]
 
 
 def validate_webhook_url(raw_url: str) -> str:
@@ -102,3 +112,45 @@ class WebhookNotifier:
             status_code=response.status_code,
             error=_redact(f"webhook returned HTTP {response.status_code}"),
         )
+
+
+async def dispatch_failure_webhook(
+    store: Store,
+    secret_box: SecretBox | None,
+    notifier: WebhookNotifier,
+    *,
+    event_type: str,
+    summary: str,
+    detail: dict[str, Any] | None = None,
+) -> WebhookResult | None:
+    """Decrypt the configured webhook URL (if any) and post a failure alert."""
+    if secret_box is None:
+        return None
+    try:
+        async with store.read() as session:
+            row = await session.get(ControllerSettings, "default")
+    except (OperationalError, ProgrammingError):
+        return None
+    if row is None or row.webhook_url_enc is None:
+        return None
+    try:
+        webhook_url = secret_box.decrypt(
+            row.webhook_url_enc,
+            context=WEBHOOK_URL_CONTEXT,
+        ).decode("utf-8")
+    except (SecretBoxError, UnicodeDecodeError):
+        logger.exception("failed to decrypt configured webhook URL for alert %s", event_type)
+        return None
+    result = await notifier.send(
+        webhook_url,
+        event_type=event_type,
+        summary=summary,
+        detail=detail,
+    )
+    if not result.ok:
+        logger.warning(
+            "failure webhook delivery failed for %s: %s",
+            event_type,
+            result.error,
+        )
+    return result

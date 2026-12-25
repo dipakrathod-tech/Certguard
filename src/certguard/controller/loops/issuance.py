@@ -54,6 +54,7 @@ from certguard.controller.dns.solver import (
     DnsSolverError,
     normalize_dns_name,
 )
+from certguard.controller.notify import FailureAlertCallback
 
 _AUDIT_ACTOR = "controller:issuance_loop"
 _ERR_ALREADY_REPLACED = "urn:ietf:params:acme:error:alreadyReplaced"
@@ -348,6 +349,7 @@ class IssuanceLoop:
         create_order_backoff_max_seconds: float = 300.0,
         clock: Callable[[], datetime] | None = None,
         on_state_change: Callable[[str], Awaitable[None]] | None = None,
+        on_failure: FailureAlertCallback | None = None,
     ) -> None:
         self._store = store
         self._acme = acme
@@ -381,6 +383,7 @@ class IssuanceLoop:
             )
         self._clock: Callable[[], datetime] = clock if clock is not None else utc_now
         self._on_state_change = on_state_change
+        self._on_failure = on_failure
         self._wake_event = asyncio.Event()
         self._active_dns_refs: dict[tuple[str, str], DnsRecordRef] = {}
         self._create_order_backoff: dict[str, _CreateOrderBackoff] = {}
@@ -692,6 +695,15 @@ class IssuanceLoop:
             if reservation.action == "skip":
                 return None
             if reservation.action == "rate_limited":
+                if self._on_failure is not None:
+                    await self._on_failure(
+                        "rate_limit_blocked",
+                        f"Local rate limit blocked issuance for {', '.join(target.identifiers)}",
+                        {
+                            "instance_id": target.instance_id,
+                            "request_id": target.request_id,
+                        },
+                    )
                 counts.rate_limited += 1
                 return None
 
@@ -863,6 +875,19 @@ class IssuanceLoop:
             exp_delay_seconds=exp_delay,
             next_retry_at=next_retry_at,
         )
+        if self._on_failure is not None:
+            await self._on_failure(
+                "order_create_failed",
+                f"ACME order creation failed for {', '.join(target.identifiers)}: {exc}",
+                {
+                    "instance_id": target.instance_id,
+                    "request_id": target.request_id,
+                    "status_code": exc.status_code,
+                    "error_type": exc.error_type,
+                    "backoff_seconds": delay,
+                    "error": str(exc),
+                },
+            )
 
     async def _run_caa_checks(
         self,
@@ -912,6 +937,17 @@ class IssuanceLoop:
                             },
                             now=now,
                         )
+                    )
+                if self._on_failure is not None:
+                    await self._on_failure(
+                        "caa_preflight_failed",
+                        error_msg,
+                        {
+                            "instance_id": target.instance_id,
+                            "request_id": target.request_id,
+                            "identifier": identifier,
+                            "error": str(exc),
+                        },
                     )
                 counts.failed += 1
                 return None
@@ -964,6 +1000,17 @@ class IssuanceLoop:
                         },
                         now=now,
                     )
+                )
+            if self._on_failure is not None:
+                await self._on_failure(
+                    "caa_preflight_blocked",
+                    error_msg,
+                    {
+                        "instance_id": target.instance_id,
+                        "request_id": target.request_id,
+                        "dnssec_active": dnssec_active,
+                        "guidance": guidance,
+                    },
                 )
             counts.caa_blocked += 1
             return None
@@ -1293,6 +1340,7 @@ class IssuanceLoop:
             if acme_order is not None and acme_order.error
             else f"ACME order {order_url} is invalid"
         )
+        emitted_invalid = False
         async with self._store.write() as session:
             existing_log = (
                 await session.execute(
@@ -1326,6 +1374,19 @@ class IssuanceLoop:
                         now=now,
                     )
                 )
+                emitted_invalid = True
+        if emitted_invalid and self._on_failure is not None:
+            await self._on_failure(
+                "order_invalid",
+                error_msg,
+                {
+                    "instance_id": target.instance_id,
+                    "request_id": target.request_id,
+                    "order_id": order_id,
+                    "order_url": order_url,
+                    "error": error_msg,
+                },
+            )
         counts.failed += 1
 
     async def _persist_order_status(
@@ -1617,4 +1678,10 @@ class IssuanceLoop:
                     detail=detail,
                     now=now,
                 )
+            )
+        if self._on_failure is not None:
+            await self._on_failure(
+                event_type,
+                message,
+                {"instance_id": instance_id, **detail},
             )

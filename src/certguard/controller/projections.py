@@ -362,6 +362,8 @@ def derive_lifecycle_steps(
     issuance_status: IssuanceStatus,
     deployment: DeploymentProjection,
     last_error: str | None,
+    deployment_epoch: int | None = None,
+    last_attempted_epoch: int | None = None,
 ) -> tuple[LifecycleStepProjection, ...]:
     """Compute the six ordered lifecycle steps for one certificate instance."""
     if csr_created_at is not None:
@@ -456,11 +458,20 @@ def derive_lifecycle_steps(
             detail="Awaiting certificate issuance",
         )
 
+    retry_pending = (
+        deployment_epoch is not None
+        and last_attempted_epoch is not None
+        and deployment_epoch > last_attempted_epoch
+    )
     outcome_for_current = (
-        deployment.outcome
-        if deployment.last_applied_generation is None
-        or deployment.last_applied_generation == desired_generation
-        else None
+        None
+        if retry_pending
+        else (
+            deployment.outcome
+            if deployment.last_applied_generation is None
+            or deployment.last_applied_generation == desired_generation
+            else None
+        )
     )
 
     if outcome_for_current == "verified":
@@ -653,3 +664,27 @@ def mask_webhook_url(raw_url: str) -> str:
     if not has_hidden_suffix:
         return f"{parts.scheme}://{netloc}"
     return f"{parts.scheme}://{netloc}/..."
+
+
+def derive_delegated_cname_target(
+    identifier: str,
+    rules: Sequence[Mapping[str, str]],
+) -> str | None:
+    """Resolve a delegated CNAME target using the longest matching source_suffix rule."""
+    host = identifier.strip().rstrip(".").lower().removeprefix("*.")
+    if not host:
+        return None
+    best_suffix = ""
+    best_zone = ""
+    for rule in rules:
+        suffix = rule.get("source_suffix", "").strip().rstrip(".").lower()
+        target_zone = rule.get("target_zone", "").strip().rstrip(".").lower()
+        if not suffix or not target_zone:
+            continue
+        if (host == suffix or host.endswith(f".{suffix}")) and len(suffix) > len(best_suffix):
+            best_suffix = suffix
+            best_zone = target_zone
+    if not best_zone:
+        return None
+    label = host.replace(".", "-")
+    return f"{label}.{best_zone}"

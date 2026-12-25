@@ -11,7 +11,35 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { ApiError, api } from "@/lib/api"
-import type { AgentDto, CertificateDetailDto } from "@/lib/schema"
+import type {
+  AgentDto,
+  CertificateDetailDto,
+  DelegatedCnameRuleDto,
+} from "@/lib/schema"
+
+function deriveCnameTarget(
+  identifier: string,
+  rules: DelegatedCnameRuleDto[],
+): string | null {
+  const host = identifier.trim().replace(/\.+$/, "").toLowerCase().replace(/^\*\./, "")
+  if (!host) return null
+  let bestSuffix = ""
+  let bestZone = ""
+  for (const rule of rules) {
+    const suffix = rule.source_suffix.trim().replace(/\.+$/, "").toLowerCase()
+    const targetZone = rule.target_zone.trim().replace(/\.+$/, "").toLowerCase()
+    if (!suffix || !targetZone) continue
+    if (
+      (host === suffix || host.endsWith(`.${suffix}`)) &&
+      suffix.length > bestSuffix.length
+    ) {
+      bestSuffix = suffix
+      bestZone = targetZone
+    }
+  }
+  if (!bestZone) return null
+  return `${host.replaceAll(".", "-")}.${bestZone}`
+}
 
 interface NewCertificateDialogProps {
   open: boolean
@@ -25,6 +53,7 @@ export function NewCertificateDialog({
   onCreated,
 }: NewCertificateDialogProps) {
   const [agents, setAgents] = useState<AgentDto[]>([])
+  const [cnameRules, setCnameRules] = useState<DelegatedCnameRuleDto[]>([])
   const [identifiersText, setIdentifiersText] = useState("")
   const [caEnvironment, setCaEnvironment] = useState("production")
   const [cnameTarget, setCnameTarget] = useState("")
@@ -41,23 +70,46 @@ export function NewCertificateDialog({
 
   useEffect(() => {
     if (!open) return
+    let cancelled = false
     setError(null)
-    api
-      .listAgents()
-      .then((res) => {
-        const usable = res.agents.filter((a) => a.status !== "revoked")
+    Promise.all([api.listAgents(), api.getProviders()])
+      .then(([agentRes, providerRes]) => {
+        if (cancelled) return
+        const usable = agentRes.agents.filter((a) => a.status !== "revoked")
         setAgents(usable)
-        if (usable.length > 0 && !agentId) {
-          setAgentId(usable[0].id)
-          if (usable[0].supported_adapters.length > 0) {
-            setAdapter(usable[0].supported_adapters[0])
-          }
-        }
+        setCnameRules(providerRes.delegated_cname_rules)
+        setCaaCheck(providerRes.caa_preflight_default_enabled)
       })
       .catch((err) => {
+        if (cancelled) return
         setError(err instanceof Error ? err.message : "Failed to load agents")
       })
-  }, [open, agentId])
+    return () => {
+      cancelled = true
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    if (agents.length === 0) {
+      if (agentId !== "") setAgentId("")
+      return
+    }
+    if (!agents.some((a) => a.id === agentId)) {
+      const next = agents[0]
+      setAgentId(next.id)
+      if (next.supported_adapters.length > 0) {
+        setAdapter(next.supported_adapters[0])
+      }
+    }
+  }, [open, agents, agentId])
+
+  const firstIdentifier =
+    identifiersText
+      .split(",")
+      .map((s) => s.trim())
+      .find(Boolean) ?? ""
+  const derivedCname = deriveCnameTarget(firstIdentifier, cnameRules)
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault()
@@ -78,19 +130,23 @@ export function NewCertificateDialog({
       setError("Listen port must be between 1 and 65535.")
       return
     }
+    const explicitCname = cnameTarget.trim()
+    if (!explicitCname && !derivedCname) {
+      setError("Enter a delegated CNAME target or configure a matching rule in DNS and providers.")
+      return
+    }
     setSubmitting(true)
     setError(null)
     try {
-      const policy = await api.createPolicy({
-        identifiers,
-        ca_environment: caEnvironment,
-        delegated_cname_target: cnameTarget,
-        key_algorithm: keyAlgorithm,
-        rekey,
-        caa_check_enabled: caaCheck,
-      })
-      const detail = await api.createCertificateInstance({
-        policy_id: policy.id,
+      const detail = await api.createCertificateWithPolicy({
+        policy: {
+          identifiers,
+          ca_environment: caEnvironment,
+          delegated_cname_target: explicitCname || undefined,
+          key_algorithm: keyAlgorithm,
+          rekey,
+          caa_check_enabled: caaCheck,
+        },
         agent_id: agentId,
         listen_address: listenAddress,
         listen_port: parsedPort,
@@ -143,12 +199,14 @@ export function NewCertificateDialog({
           </label>
 
           <label className="flex flex-col gap-1">
-            <span className="font-medium">Delegated CNAME target</span>
+            <span className="font-medium">
+              Delegated CNAME target{derivedCname ? " (auto from rule if blank)" : ""}
+            </span>
             <Input
-              required
+              required={!derivedCname}
               value={cnameTarget}
               onChange={(e) => setCnameTarget(e.target.value)}
-              placeholder="example-com.acme-verify.net"
+              placeholder={derivedCname ?? "example-com.acme-verify.net"}
               className="font-mono"
             />
           </label>
@@ -184,7 +242,18 @@ export function NewCertificateDialog({
               <select
                 required
                 value={agentId}
-                onChange={(e) => setAgentId(e.target.value)}
+                onChange={(e) => {
+                  const nextId = e.target.value
+                  setAgentId(nextId)
+                  const chosen = agents.find((a) => a.id === nextId)
+                  if (chosen && chosen.supported_adapters.length > 0) {
+                    setAdapter((prevAdapter) =>
+                      chosen.supported_adapters.includes(prevAdapter)
+                        ? prevAdapter
+                        : chosen.supported_adapters[0],
+                    )
+                  }
+                }}
                 className="h-8 rounded-[var(--radius-control)] border border-[var(--control-border)] bg-[var(--surface-elevated)] px-2 font-mono text-xs"
               >
                 {agents.length === 0 && <option value="">No active agents</option>}

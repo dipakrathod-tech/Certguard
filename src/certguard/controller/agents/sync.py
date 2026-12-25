@@ -24,6 +24,7 @@ from certguard.controller.db.models import (
     utc_now,
 )
 from certguard.controller.db.store import Store
+from certguard.controller.notify import FailureAlertCallback
 from certguard.protocol.messages import (
     CsrDirective,
     CsrSubmitted,
@@ -429,11 +430,13 @@ async def handle_deployment_reported(
     agent_id: str,
     msg: DeploymentReported,
     *,
+    on_failure: FailureAlertCallback | None = None,
     now: datetime | None = None,
 ) -> bool:
     """Apply a fresh DeploymentReported outcome and fence out stale epochs."""
     ts = now if now is not None else utc_now()
     actor = f"{_AUDIT_ACTOR_PREFIX}{agent_id}"
+    failure_alert: tuple[str, str, dict[str, object]] | None = None
 
     async with store.write() as session:
         agent = await session.get(Agent, agent_id)
@@ -572,25 +575,35 @@ async def handle_deployment_reported(
             instance.last_attempted_epoch = msg.deployment_epoch
             instance.last_error = msg.logs or msg.outcome
 
+        detail: dict[str, object] = {
+            "generation": msg.generation,
+            "deployment_epoch": msg.deployment_epoch,
+            "observed_revision": msg.observed_revision,
+            "served_fingerprint_sha256": msg.served_fingerprint_sha256,
+            "cert_not_after": (
+                msg.cert_not_after.isoformat()
+                if msg.cert_not_after is not None
+                else None
+            ),
+            "logs": msg.logs,
+        }
         session.add(
             _audit(
                 actor=actor,
                 entity_type="server_certificate_instance",
                 entity_id=instance.id,
                 event_type=f"deployment_{msg.outcome}",
-                detail={
-                    "generation": msg.generation,
-                    "deployment_epoch": msg.deployment_epoch,
-                    "observed_revision": msg.observed_revision,
-                    "served_fingerprint_sha256": msg.served_fingerprint_sha256,
-                    "cert_not_after": (
-                        msg.cert_not_after.isoformat()
-                        if msg.cert_not_after is not None
-                        else None
-                    ),
-                    "logs": msg.logs,
-                },
+                detail=detail,
                 now=ts,
             )
         )
-        return True
+        if msg.outcome in {"rolled_back", "rejected_validation"}:
+            failure_alert = (
+                f"deployment_{msg.outcome}",
+                f"Deployment {msg.outcome} for {instance.sni_hostname} (epoch {msg.deployment_epoch})",
+                {"instance_id": instance.id, "agent_id": agent_id, **detail},
+            )
+    if failure_alert is not None and on_failure is not None:
+        event_type, summary, alert_detail = failure_alert
+        await on_failure(event_type, summary, alert_detail)
+    return True

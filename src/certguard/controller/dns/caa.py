@@ -23,6 +23,10 @@ class CaaLookupError(Exception):
     """Raised when a CAA DNS lookup fails or inputs are invalid."""
 
 
+class CaaInvalidInputError(CaaLookupError):
+    """Raised when a caller-supplied CAA identifier is invalid."""
+
+
 @dataclass(frozen=True, slots=True)
 class CaaRecord:
     """Parsed CAA resource record associated with an owner DNS name."""
@@ -76,16 +80,16 @@ def parse_caa_value(raw_value: str) -> tuple[str, tuple[tuple[str, str], ...]]:
 
 def _normalize_identifier(identifier: str) -> tuple[str, str, bool]:
     if not isinstance(identifier, str):
-        raise CaaLookupError("identifier must be a string")
+        raise CaaInvalidInputError("identifier must be a string")
     norm = identifier.strip().rstrip(".").lower()
     if not norm or any(ch.isspace() for ch in norm):
-        raise CaaLookupError("identifier must be a non-empty DNS name")
+        raise CaaInvalidInputError("identifier must be a non-empty DNS name")
     if norm == "*":
-        raise CaaLookupError("wildcard identifier must include a base domain")
+        raise CaaInvalidInputError("wildcard identifier must include a base domain")
     if norm.startswith("*."):
         walk_name = norm[2:]
         if not walk_name or any(ch.isspace() for ch in walk_name):
-            raise CaaLookupError("wildcard identifier must include a base domain")
+            raise CaaInvalidInputError("wildcard identifier must include a base domain")
         return norm, walk_name, True
     return norm, norm, False
 
