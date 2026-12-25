@@ -387,6 +387,7 @@ class IssuanceLoop:
         self._wake_event = asyncio.Event()
         self._active_dns_refs: dict[tuple[str, str], DnsRecordRef] = {}
         self._create_order_backoff: dict[str, _CreateOrderBackoff] = {}
+        self._alerted_failures: set[tuple[str, str, str]] = set()
 
     def wake(self) -> None:
         self._wake_event.set()
@@ -432,6 +433,11 @@ class IssuanceLoop:
             for req_id, state in self._create_order_backoff.items()
             if req_id in active_request_ids
         }
+        self._alerted_failures = {
+            entry
+            for entry in self._alerted_failures
+            if entry[0] == "dns_cleanup_failed" or entry[1] in active_request_ids
+        }
         counts = _MutableTickCounts()
         failed_cleanups: set[tuple[str, str]] = set()
 
@@ -461,8 +467,15 @@ class IssuanceLoop:
                         "error": str(exc),
                     },
                     now=now,
+                    alert_key=target.request_id,
+                    alert_sig=f"{type(exc).__name__}:{exc}",
                 )
                 counts.failed += 1
+            else:
+                self._clear_failure_alerts(
+                    event_type="reconciliation_failed",
+                    key=target.request_id,
+                )
 
         await self._cleanup_terminal_persisted_dns_refs(
             now=now,
@@ -695,17 +708,22 @@ class IssuanceLoop:
             if reservation.action == "skip":
                 return None
             if reservation.action == "rate_limited":
-                if self._on_failure is not None:
-                    await self._on_failure(
-                        "rate_limit_blocked",
-                        f"Local rate limit blocked issuance for {', '.join(target.identifiers)}",
-                        {
-                            "instance_id": target.instance_id,
-                            "request_id": target.request_id,
-                        },
-                    )
+                await self._emit_failure_once(
+                    event_type="rate_limit_blocked",
+                    key=target.request_id,
+                    sig="",
+                    summary=f"Local rate limit blocked issuance for {', '.join(target.identifiers)}",
+                    detail={
+                        "instance_id": target.instance_id,
+                        "request_id": target.request_id,
+                    },
+                )
                 counts.rate_limited += 1
                 return None
+            self._clear_failure_alerts(
+                event_type="rate_limit_blocked",
+                key=target.request_id,
+            )
 
             assert reservation.bucket_id is not None
             try:
@@ -1637,21 +1655,26 @@ class IssuanceLoop:
                         now=now,
                     )
                 )
-            if self._on_failure is not None:
-                await self._on_failure(
-                    "dns_cleanup_failed",
-                    f"DNS cleanup failed for {ref.record_name}: {exc}",
-                    {
-                        "instance_id": instance_id,
-                        "order_id": order_id,
-                        "identifier": identifier,
-                        "record_name": ref.record_name,
-                        "error": str(exc),
-                    },
-                )
+            await self._emit_failure_once(
+                event_type="dns_cleanup_failed",
+                key=f"{order_id}:{identifier}",
+                sig=str(exc),
+                summary=f"DNS cleanup failed for {ref.record_name}: {exc}",
+                detail={
+                    "instance_id": instance_id,
+                    "order_id": order_id,
+                    "identifier": identifier,
+                    "record_name": ref.record_name,
+                    "error": str(exc),
+                },
+            )
             return
 
         self._active_dns_refs.pop(key, None)
+        self._clear_failure_alerts(
+            event_type="dns_cleanup_failed",
+            key=f"{order_id}:{identifier}",
+        )
         async with self._store.write() as session:
             rows = list(
                 (
@@ -1669,6 +1692,28 @@ class IssuanceLoop:
                 row.dns_zone_id = None
                 row.dns_record_id = None
 
+    async def _emit_failure_once(
+        self,
+        *,
+        event_type: str,
+        key: str,
+        sig: str,
+        summary: str,
+        detail: dict[str, object],
+    ) -> None:
+        alert_key = (event_type, key, sig)
+        if self._on_failure is None or alert_key in self._alerted_failures:
+            return
+        self._alerted_failures.add(alert_key)
+        await self._on_failure(event_type, summary, detail)
+
+    def _clear_failure_alerts(self, *, event_type: str, key: str) -> None:
+        self._alerted_failures = {
+            entry
+            for entry in self._alerted_failures
+            if not (entry[0] == event_type and entry[1] == key)
+        }
+
     async def _record_instance_error(
         self,
         instance_id: str,
@@ -1677,6 +1722,8 @@ class IssuanceLoop:
         message: str,
         detail: dict[str, object],
         now: datetime,
+        alert_key: str | None = None,
+        alert_sig: str | None = None,
     ) -> None:
         async with self._store.write() as session:
             instance = await session.get(ServerCertificateInstance, instance_id)
@@ -1691,7 +1738,15 @@ class IssuanceLoop:
                     now=now,
                 )
             )
-        if self._on_failure is not None:
+        if alert_key is not None:
+            await self._emit_failure_once(
+                event_type=event_type,
+                key=alert_key,
+                sig=alert_sig if alert_sig is not None else message,
+                summary=message,
+                detail={"instance_id": instance_id, **detail},
+            )
+        elif self._on_failure is not None:
             await self._on_failure(
                 event_type,
                 message,

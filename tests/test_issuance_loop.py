@@ -2355,3 +2355,161 @@ async def test_dns_cleanup_failed_emits_on_failure_callback(tmp_path: Path) -> N
         assert "dns_cleanup_failed" in failures
 
 
+async def test_issuance_loop_throttles_repeat_failure_webhooks_and_wraps_label_too_long(
+    tmp_path: Path,
+) -> None:
+    from certguard.controller.acme.ratelimit import compute_identifiers_hash
+    from certguard.controller.dns.cloudflare import CloudflareDnsSolver
+    from certguard.controller.dns.solver import DnsSolverError
+
+    solver_long = CloudflareDnsSolver("tok", zone_id="z1", nameservers=["127.0.0.1"])
+    try:
+        with pytest.raises(DnsSolverError):
+            await solver_long._default_txt_lookup(f"{'a' * 70}.acme-verify.net")
+    finally:
+        await solver_long.aclose()
+
+    now = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    clock = _MutableClock(now)
+    webhook_counts: dict[str, int] = {}
+
+    async def _on_failure(event_type: str, _summary: str, _detail: dict[str, object]) -> None:
+        webhook_counts[event_type] = webhook_counts.get(event_type, 0) + 1
+
+    async with await _init_store(tmp_path) as store:
+        await _seed_instance(
+            store,
+            instance_id="i-clean",
+            policy_id="p-clean",
+            request_id="r-clean",
+            now=now,
+            identifiers=("clean.example.com",),
+        )
+        async with store.write() as session:
+            for inst_id, pol_id, req_id, ident in (
+                ("i-rl", "p-rl", "r-rl", "rl.example.com"),
+                ("i-rec", "p-rec", "r-rec", "rec.example.com"),
+            ):
+                session.add(
+                    CertificatePolicy(
+                        id=pol_id,
+                        identifiers=[ident],
+                        ca_environment="production",
+                        challenge_method="dns-01",
+                        delegated_cname_target="_acme-challenge.auth.example.net.",
+                        key_algorithm="ecdsa-p256",
+                        rekey=True,
+                        caa_check_enabled=True,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                session.add(
+                    ServerCertificateInstance(
+                        id=inst_id,
+                        policy_id=pol_id,
+                        agent_id="agent-1",
+                        desired_generation=1,
+                        listen_address="0.0.0.0",
+                        listen_port=443,
+                        sni_hostname=ident,
+                        adapter="nginx",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                await session.flush()
+                session.add(
+                    CertificateRequest(
+                        id=req_id,
+                        instance_id=inst_id,
+                        generation=1,
+                        csr_pem=_make_csr_pem((ident,)),
+                        public_key_spki_sha256="b" * 64,
+                        submitted_by_agent_id="agent-1",
+                        created_at=now,
+                    )
+                )
+        async with store.write() as session:
+            session.add(
+                Order(
+                    id="ord-clean",
+                    request_id="r-clean",
+                    order_url="https://acme.test/order/clean",
+                    status="invalid",
+                    created_at=now,
+                )
+            )
+            await session.flush()
+            session.add(
+                Challenge(
+                    id="ch-clean",
+                    order_id="ord-clean",
+                    identifier="clean.example.com",
+                    challenge_type="dns-01",
+                    token="tok-clean",
+                    dns_record_name="verify.example.net",
+                    dns_record_value="txt-val",
+                    dns_zone_id="z1",
+                    dns_record_id="r1",
+                    status="invalid",
+                    created_at=now,
+                )
+            )
+            rl_hash = compute_identifiers_hash(("rl.example.com",))
+            for idx in range(5):
+                session.add(
+                    RateLimitBucket(
+                        id=f"rl-b-{idx}",
+                        identifiers_hash=rl_hash,
+                        ca_environment="production",
+                        issued_at=now - timedelta(hours=idx + 1),
+                        order_id=None,
+                        request_id=None,
+                    )
+                )
+            session.add(
+                Order(
+                    id="ord-rec",
+                    request_id="r-rec",
+                    order_url="https://acme.test/order/rec",
+                    status="pending",
+                    created_at=now,
+                )
+            )
+
+        class _FlakySolver(_FakeSolver):
+            async def present(self, record_name: str, record_value: str) -> DnsRecordRef:
+                raise DnsApiError("403 Invalid token")
+
+            async def cleanup(self, ref: DnsRecordRef) -> None:
+                raise DnsApiError("cloudflare 500")
+
+        acme = _FakeAcme(store, clock)
+        acme.orders["https://acme.test/order/rec"] = _FakeOrderState(
+            "https://acme.test/order/rec",
+            ("rec.example.com",),
+            replaces_cert_id=None,
+            expires_at=now + timedelta(days=7),
+        )
+        solver = _FlakySolver(store, propagate=False)
+        loop = IssuanceLoop(
+            store,
+            acme,
+            solver,
+            caa_resolver=_allow_caa,
+            clock=clock,
+            on_failure=_on_failure,
+        )
+        for _ in range(3):
+            await loop.run_once()
+            clock.advance(timedelta(seconds=5))
+
+        assert webhook_counts == {
+            "dns_cleanup_failed": 1,
+            "order_invalid": 1,
+            "rate_limit_blocked": 1,
+            "reconciliation_failed": 1,
+        }
+
+
