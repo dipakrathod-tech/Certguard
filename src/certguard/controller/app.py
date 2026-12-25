@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from uvicorn.protocols.http.h11_impl import H11Protocol
@@ -303,10 +303,21 @@ def _mount_web_dist(app: FastAPI, web_dist_dir: Path | None) -> None:
     if assets_dir.is_dir():
         app.mount("/assets", _ImmutableAssetFiles(directory=assets_dir), name="web-assets")
 
-    @app.get("/{full_path:path}", include_in_schema=False)
-    async def _serve_spa(full_path: str) -> FileResponse:
-        normalized = full_path.lstrip("/").lower()
+    @app.api_route(
+        "/{full_path:path}",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+        include_in_schema=False,
+    )
+    async def _serve_spa(full_path: str, request: Request) -> FileResponse:
+        normalized = full_path.replace("\\", "/").lstrip("/").lower()
         if normalized == "api" or normalized.startswith("api/"):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="not found")
+        if request.method != "GET":
+            raise HTTPException(
+                status_code=status.HTTP_405_METHOD_NOT_ALLOWED,
+                detail="Method Not Allowed",
+            )
+        if "\x00" in full_path:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="not found")
         if full_path:
             candidate = (dist_root / full_path).resolve()
