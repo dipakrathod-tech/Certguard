@@ -17,7 +17,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -278,6 +278,22 @@ class PolicyPatchRequest(_StrictRequest):
     key_algorithm: KeyAlgorithm | None = None
     rekey: bool | None = None
     caa_check_enabled: bool | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_non_nullable_nulls(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            for field in (
+                "identifiers",
+                "ca_environment",
+                "delegated_cname_target",
+                "key_algorithm",
+                "rekey",
+                "caa_check_enabled",
+            ):
+                if field in data and data[field] is None:
+                    raise ValueError(f"{field} must not be null")
+        return data
 
     @field_validator("identifiers")
     @classmethod

@@ -608,6 +608,17 @@ async def test_provider_defaults_apply_to_policy_and_atomic_creation(tmp_path: P
             )
             assert no_match.status_code == 400
 
+            for bad_patch in (
+                {"identifiers": None},
+                {"ca_environment": None},
+                {"delegated_cname_target": None},
+                {"key_algorithm": None},
+                {"rekey": None},
+                {"caa_check_enabled": None},
+            ):
+                patch_null = await client.patch(f"/api/policies/{pol.json()['id']}", json=bad_patch)
+                assert patch_null.status_code == 422, f"{bad_patch!r} -> {patch_null.status_code}: {patch_null.text}"
+
             combo = await client.post(
                 "/api/certificates/with-policy",
                 json={

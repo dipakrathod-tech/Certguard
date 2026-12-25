@@ -4,7 +4,7 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from certguard.controller.config import ControllerConfig
 from certguard.controller.crypto import SecretBox, SecretBoxError
@@ -16,7 +16,7 @@ from certguard.controller.dns.caa import (
     check_caa_preflight,
 )
 from certguard.controller.dns.cloudflare import CloudflareDnsSolver
-from certguard.controller.dns.solver import DnsConfigError, normalize_dns_name
+from certguard.controller.dns.solver import DnsConfigError, validate_dns_hostname
 from certguard.controller.loops.issuance import IssuanceLoop
 from certguard.controller.notify import (
     WEBHOOK_URL_CONTEXT,
@@ -41,7 +41,11 @@ class DelegatedCnameRuleDto(BaseModel):
     @classmethod
     def _clean_dns(cls, value: str) -> str:
         try:
-            return normalize_dns_name(value)
+            return validate_dns_hostname(
+                value,
+                field_name="delegated CNAME domain",
+                allow_wildcard=False,
+            )
         except DnsConfigError as exc:
             raise ValueError(str(exc)) from exc
 
@@ -69,14 +73,40 @@ class ProviderSettingsUpdateRequest(BaseModel):
     caa_preflight_default_enabled: bool | None = None
     webhook_url: str | None = Field(default=None, max_length=1024)
 
-    @field_validator("cloudflare_api_token", "cloudflare_zone_id")
+    @model_validator(mode="before")
     @classmethod
-    def _strip_optional(cls, value: str | None) -> str | None:
+    def _reject_non_nullable_nulls(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            for field in ("delegated_cname_rules", "caa_preflight_default_enabled"):
+                if field in data and data[field] is None:
+                    raise ValueError(f"{field} must not be null")
+        return data
+
+    @field_validator("cloudflare_api_token")
+    @classmethod
+    def _clean_cf_token(cls, value: str | None) -> str | None:
         if value is None:
             return None
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("value must not be blank; pass null to clear")
+        if any(ch.isspace() or ord(ch) < 33 or ord(ch) >= 127 for ch in cleaned):
+            raise ValueError("cloudflare_api_token must contain only printable ASCII characters")
+        return cleaned
+
+    @field_validator("cloudflare_zone_id")
+    @classmethod
+    def _clean_cf_zone_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("value must not be blank; pass null to clear")
+        if any(
+            ch.isspace() or ord(ch) < 33 or ord(ch) >= 127 or ch in "/?#\\"
+            for ch in cleaned
+        ):
+            raise ValueError("cloudflare_zone_id contains invalid characters")
         return cleaned
 
     @field_validator("webhook_url")
@@ -280,29 +310,39 @@ async def update_provider_settings(
                     context=CLOUDFLARE_TOKEN_CONTEXT,
                 ).decode("utf-8")
                 solver_zone_id = row.cloudflare_zone_id
-            except (SecretBoxError, UnicodeDecodeError):
+            except (SecretBoxError, UnicodeDecodeError) as exc:
+                if "cloudflare_zone_id" in fields:
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail="failed to decrypt stored Cloudflare API token",
+                    ) from exc
                 solver_token = None
 
     if "cloudflare_api_token" in fields or "cloudflare_zone_id" in fields:
         apply_solver = getattr(request.app.state, "apply_solver", None)
+        old_solver = getattr(request.app.state, "solver", None)
+        new_solver: CloudflareDnsSolver | None = None
         cleared_token = (
             "cloudflare_api_token" in fields and payload.cloudflare_api_token is None
         )
+        should_swap = False
         if cleared_token:
-            if apply_solver is not None:
-                apply_solver(None)
-            else:
-                request.app.state.solver = None
-                if issuance_loop is not None:
-                    issuance_loop.set_solver(None)
+            should_swap = True
         elif solver_token is not None:
             new_solver = CloudflareDnsSolver(solver_token, zone_id=solver_zone_id)
+            should_swap = True
+
+        if should_swap:
             if apply_solver is not None:
                 apply_solver(new_solver)
             else:
                 request.app.state.solver = new_solver
                 if issuance_loop is not None:
                     issuance_loop.set_solver(new_solver)
+            if old_solver is not None and old_solver is not new_solver:
+                aclose = getattr(old_solver, "aclose", None)
+                if callable(aclose):
+                    await aclose()
 
     return _build_dto(
         row,
