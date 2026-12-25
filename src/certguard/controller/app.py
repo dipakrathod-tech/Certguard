@@ -17,14 +17,18 @@ from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIO
 
 from certguard.controller.acme.ari import AriClient
 from certguard.controller.acme.provider import ACMEProvider
+from certguard.controller.acme.rfc8555 import Rfc8555Client
 from certguard.controller.agents.hub import AgentHub
 from certguard.controller.api.agents import router as agents_router
 from certguard.controller.api.dashboard import router as dashboard_router
 from certguard.controller.api.providers import router as providers_router
 from certguard.controller.config import (
     ControllerConfig,
+    build_acme_ssl_context,
     build_controller_ssl_context,
+    load_or_create_acme_account,
     load_or_create_agent_ca,
+    save_acme_account_metadata,
 )
 from certguard.controller.crypto import AgentCA, SecretBox
 from certguard.controller.db.store import Store
@@ -109,6 +113,29 @@ def create_app(
         active_secret_box = box
         active_ca = load_or_create_agent_ca(config, box)
 
+    active_acme: ACMEProvider | None = acme
+    active_ari_client: AriClient | None = ari_client
+    owned_acme: Rfc8555Client | None = None
+    owned_ari: AriClient | None = None
+    if config.acme_directory_url is not None and (
+        active_acme is None or active_ari_client is None
+    ):
+        acme_ssl_ctx = build_acme_ssl_context(config)
+        if active_acme is None:
+            if active_secret_box is None:
+                active_secret_box = SecretBox.from_env()
+            persisted_acme = load_or_create_acme_account(config, active_secret_box)
+            owned_acme = Rfc8555Client(
+                config.acme_directory_url,
+                persisted_acme.account_key_pem,
+                account_url=persisted_acme.account_url,
+                ssl_context=acme_ssl_ctx,
+            )
+            active_acme = owned_acme
+        if active_ari_client is None:
+            owned_ari = AriClient(ssl_context=acme_ssl_ctx)
+            active_ari_client = owned_ari
+
     issuance_loop: IssuanceLoop | None = None
     ari_loop: AriLoop | None = None
     stop_event_ref: dict[str, asyncio.Event | None] = {"value": None}
@@ -172,10 +199,10 @@ def create_app(
         notify_tasks.add(task)
         task.add_done_callback(notify_tasks.discard)
 
-    if acme is not None and solver is not None:
+    if active_acme is not None and solver is not None:
         issuance_loop = IssuanceLoop(
             active_store,
-            acme,
+            active_acme,
             solver,
             ca_domain=config.ca_domain,
             caa_resolver=caa_resolver,
@@ -212,10 +239,10 @@ def create_app(
             tasks.append(asyncio.create_task(new_loop.run(active_stop)))
         return new_loop
 
-    if ari_client is not None and config.acme_directory_url is not None:
+    if active_ari_client is not None and config.acme_directory_url is not None:
         ari_loop = AriLoop(
             active_store,
-            ari_client,
+            active_ari_client,
             config.acme_directory_url,
             poll_interval_seconds=ari_poll_interval_seconds,
             on_state_change=_schedule_notify,
@@ -226,16 +253,32 @@ def create_app(
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         stop_event = asyncio.Event()
         tasks.clear()
-        if _app.state.solver is None and active_secret_box is not None:
-            await _hydrate_persisted_solver(_app, active_store, active_secret_box)
-        stop_event_ref["value"] = stop_event
-        tasks.append(asyncio.create_task(active_hub.run_revocation_sweep(stop_event)))
-        active_issuance_loop: IssuanceLoop | None = _app.state.issuance_loop
-        if active_issuance_loop is not None:
-            tasks.append(asyncio.create_task(active_issuance_loop.run(stop_event)))
-        if ari_loop is not None:
-            tasks.append(asyncio.create_task(ari_loop.run(stop_event)))
         try:
+            if owned_acme is not None and owned_acme.account_url is None:
+                assert config.acme_directory_url is not None
+                if not config.acme_tos_agreed:
+                    raise RuntimeError(
+                        "CERTGUARD_ACME_TOS_AGREED=1 is required to register a new ACME account"
+                    )
+                account = await owned_acme.create_account(
+                    config.acme_contact_emails,
+                    terms_of_service_agreed=True,
+                )
+                save_acme_account_metadata(
+                    config,
+                    directory_url=config.acme_directory_url,
+                    account_url=account.account_url,
+                )
+                logger.info("registered ACME account for %s", config.acme_directory_url)
+            if _app.state.solver is None and active_secret_box is not None:
+                await _hydrate_persisted_solver(_app, active_store, active_secret_box)
+            stop_event_ref["value"] = stop_event
+            tasks.append(asyncio.create_task(active_hub.run_revocation_sweep(stop_event)))
+            active_issuance_loop: IssuanceLoop | None = _app.state.issuance_loop
+            if active_issuance_loop is not None:
+                tasks.append(asyncio.create_task(active_issuance_loop.run(stop_event)))
+            if ari_loop is not None:
+                tasks.append(asyncio.create_task(ari_loop.run(stop_event)))
             yield
         finally:
             stop_event.set()
@@ -259,8 +302,16 @@ def create_app(
                     pass
                 except Exception:
                     logger.exception("background controller task failed during shutdown")
-            if owns_store:
-                await active_store.dispose()
+            try:
+                if owned_acme is not None:
+                    await owned_acme.aclose()
+            finally:
+                try:
+                    if owned_ari is not None:
+                        await owned_ari.aclose()
+                finally:
+                    if owns_store:
+                        await active_store.dispose()
 
     app = FastAPI(title="Certguard Controller", lifespan=_lifespan)
     app_ref["app"] = app
@@ -269,7 +320,8 @@ def create_app(
     app.state.agent_ca = active_ca
     app.state.secret_box = active_secret_box
     app.state.hub = active_hub
-    app.state.acme = acme
+    app.state.acme = active_acme
+    app.state.ari_client = active_ari_client
     app.state.solver = solver
     app.state.caa_resolver = caa_resolver
     app.state.notifier = notifier if notifier is not None else WebhookNotifier()
