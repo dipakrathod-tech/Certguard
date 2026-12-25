@@ -1,28 +1,30 @@
 # Deploy the Certguard controller
 
-This guide deploys one Certguard controller container that serves both the HTTP and WebSocket API and the compiled React dashboard from `/app/web/dist`.
+This guide deploys one Certguard controller container that serves the HTTP and WebSocket API and the compiled React dashboard from `/app/web/dist`.
 
 ## Prerequisites
+
+Confirm you have these items before you start:
 
 - Docker Engine with persistent volume support.
 - A TLS server certificate and private key for the controller HTTPS listener (`CERTGUARD_TLS_CERT_PATH` and `CERTGUARD_TLS_KEY_PATH`).
 - A private directory or volume for `/data`.
 
-Dashboard API endpoints do not include built-in multi-user authentication in `v0.1.0`. Bind the controller port to `127.0.0.1` or place it behind an authenticated reverse proxy. Do not expose dashboard routes directly to the public internet.
+Dashboard API endpoints do not include built-in operator authentication in `v0.1.0`. Bind the published controller port to `127.0.0.1`, or place the controller behind an authenticated reverse proxy. Do not expose dashboard routes to the public internet.
 
 ## Build the image
 
-Build the four-stage image from the repository root.
+Run this command from the repository root to build the four-stage image:
 
 ```sh
 docker build -t certguard:0.1.0 .
 ```
 
-The `web-builder` stage compiles `web/` into `dist/`. The `runtime` stage copies `/app/.venv`, `/app/web/dist`, and `alembic.ini` and runs as the non-root `certguard` user with `/data` set to mode `0700`.
+The `web-builder` stage compiles the React dashboard bundle. The `runtime` stage copies `/app/.venv`, `/app/web/dist`, and `alembic.ini`. The container runs as the non-root `certguard` user with `/data` set to mode `0700`.
 
 ## Generate and back up the master key
 
-Create a 32-byte base64url master key for `SecretBox`. Store this key in your secret manager separately from `/data/app.db`. Losing the key makes encrypted Cloudflare tokens, webhook URLs, and the agent CA key unrecoverable.
+If you lose this key, you cannot recover encrypted Cloudflare tokens, failure webhook URLs, or the agent CA private key. Store the key in your secret manager separately from `/data/app.db`. Run this command to create a 32-byte base64url master key for `SecretBox`:
 
 ```sh
 python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode("ascii"))'
@@ -30,7 +32,7 @@ python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).de
 
 ## Run migrations
 
-Run Alembic migrations against the persistent volume before starting the controller.
+Run Alembic migrations against the persistent volume before you start the controller:
 
 ```sh
 docker run --rm \
@@ -40,23 +42,25 @@ docker run --rm \
   -c /app/alembic.ini upgrade head
 ```
 
-You should see migrations complete through revision `0005_dashboard_settings_and_override`.
+Confirm that migrations complete through revision `0005_dashboard_settings_and_override`.
 
 ## Start the controller
 
-Mount the TLS certificate and key read-only and pass `CERTGUARD_MASTER_KEY` and `CERTGUARD_PUBLIC_URL`.
+Mount the TLS certificate and key read-only. Pass `CERTGUARD_MASTER_KEY` and `CERTGUARD_PUBLIC_URL` using these environment variables:
 
 | Environment variable | Required | Default | Notes |
 | :--- | :--- | :--- | :--- |
-| `CERTGUARD_MASTER_KEY` | Yes | None | 32-byte base64url key read by `SecretBox.from_env()` |
+| `CERTGUARD_MASTER_KEY` | Yes | None | 32-byte base64url key read by `SecretBox` |
 | `CERTGUARD_TLS_CERT_PATH` | Yes | None | Path to the controller TLS certificate inside the container |
 | `CERTGUARD_TLS_KEY_PATH` | Yes | None | Path to the controller TLS private key inside the container |
 | `CERTGUARD_PUBLIC_URL` | No | None | External HTTPS URL embedded in enrollment commands |
 | `CERTGUARD_CA_DOMAIN` | No | `letsencrypt.org` | CA domain checked during CAA preflight |
 | `DATABASE_URL` | No | `sqlite+aiosqlite:////data/app.db` | Async SQLAlchemy database URL |
-| `CERTGUARD_WEB_DIST_DIR` | No | None in code, `/app/web/dist` in `Dockerfile` | Directory containing the built React `dist/` bundle, read by `ControllerConfig.from_env()` in `src/certguard/controller/config.py` |
+| `CERTGUARD_WEB_DIST_DIR` | No | None outside Docker, `/app/web/dist` in `Dockerfile` | Directory containing the compiled React dashboard bundle |
 
-Outside Docker, `CERTGUARD_WEB_DIST_DIR` is optional. If you leave it unset or point it at a directory without `index.html`, FastAPI serves only the HTTP and WebSocket API routes.
+Outside Docker, `CERTGUARD_WEB_DIST_DIR` is optional. If you leave `CERTGUARD_WEB_DIST_DIR` unset or point to a directory without `index.html`, FastAPI serves only the HTTP and WebSocket API routes.
+
+Start the controller container with this command:
 
 ```sh
 docker run -d \
@@ -75,13 +79,15 @@ docker run -d \
 
 ## Verify the running container
 
-1. Call `GET https://127.0.0.1:8443/api/health` with your CA certificate and confirm it returns `{"status":"ok"}`.
-2. Open `https://127.0.0.1:8443/` in a browser and confirm all five sidebar views load (**Overview**, **Certificates**, **Servers and agents**, **DNS and providers**, and **Logs and audit**).
-3. Run `docker exec certguard id` and confirm the container runs as `certguard`, not `root`.
+Run these checks to confirm the controller is healthy:
+
+1. Call `GET https://127.0.0.1:8443/api/health` with your CA certificate. Confirm the response is `{"status":"ok"}`.
+2. Open `https://127.0.0.1:8443/` in a browser. Confirm all five sidebar views load (**Overview**, **Certificates**, **Servers and agents**, **DNS and providers**, and **Logs and audit**).
+3. Run `docker exec certguard id`. Confirm the container runs as `certguard`, not `root`.
 
 ## Back up the database safely
 
-Do not copy `/data/app.db` with `cp` while the controller runs in SQLite WAL mode. Use `VACUUM INTO` inside the container instead, then store the snapshot and `CERTGUARD_MASTER_KEY` in separate backup destinations.
+Do not copy `/data/app.db` with `cp` while the controller runs in SQLite WAL mode. Run `VACUUM INTO` inside the container instead. Store the snapshot and `CERTGUARD_MASTER_KEY` in separate backup destinations.
 
 ```sh
 docker exec certguard python -c "import sqlite3; c=sqlite3.connect('/data/app.db'); c.execute(\"VACUUM INTO '/data/backup.db'\"); c.close()"
