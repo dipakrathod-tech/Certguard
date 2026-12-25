@@ -9,6 +9,11 @@ wheels/
 # Virtual environments
 .venv
 
+# Web frontend
+web/node_modules/
+web/dist/
+web/.pnpm-store/
+
 # Local agent tooling
 .agents/
 skills-lock.json
