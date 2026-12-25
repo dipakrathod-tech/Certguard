@@ -225,10 +225,10 @@ def create_app(
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         stop_event = asyncio.Event()
-        stop_event_ref["value"] = stop_event
         tasks.clear()
         if _app.state.solver is None and active_secret_box is not None:
             await _hydrate_persisted_solver(_app, active_store, active_secret_box)
+        stop_event_ref["value"] = stop_event
         tasks.append(asyncio.create_task(active_hub.run_revocation_sweep(stop_event)))
         active_issuance_loop: IssuanceLoop | None = _app.state.issuance_loop
         if active_issuance_loop is not None:

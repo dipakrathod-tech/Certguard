@@ -3,13 +3,14 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import ipaddress
 import json
+import re
 import shlex
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 from cryptography import x509
@@ -1833,17 +1834,17 @@ async def create_agent_join_token(
         if payload is not None and payload.ttl_seconds is not None
         else config.join_token_ttl_seconds
     )
+    if config.public_url is not None:
+        controller_url = config.public_url
+    else:
+        raw_host = request.headers.get("host") or f"127.0.0.1:{config.port}"
+        controller_url = f"https://{_validate_host_header(raw_host)}"
     token_id, raw_token = await create_join_token(
         store,
         ttl_seconds=ttl,
         actor=_OPERATOR_ACTOR,
         now=now,
     )
-    if config.public_url is not None:
-        controller_url = config.public_url
-    else:
-        raw_host = request.headers.get("host") or f"127.0.0.1:{config.port}"
-        controller_url = f"https://{_validate_host_header(raw_host)}"
     spki_pin = _compute_controller_spki_pin(config)
     parts = [
         "certguard",
@@ -1913,38 +1914,57 @@ async def revoke_agent_endpoint(agent_id: str, request: Request) -> AgentDto:
     return _agent_dtos([agent], {agent_id: count}, hub.connected_agent_ids())[0]
 
 
+_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
 def _validate_host_header(raw_host: str) -> str:
+    def _reject() -> HTTPException:
+        return HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="invalid Host header; configure CERTGUARD_PUBLIC_URL",
+        )
+
     cleaned = raw_host.strip()
     if (
         not cleaned
-        or any(ch.isspace() or ord(ch) < 32 or ch in "/?#@'\";" for ch in cleaned)
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
     ):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="invalid Host header; configure CERTGUARD_PUBLIC_URL",
-        )
-    parts = urlsplit(f"https://{cleaned}")
-    try:
-        hostname = parts.hostname
-        _ = parts.port
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="invalid Host header; configure CERTGUARD_PUBLIC_URL",
-        ) from exc
-    if (
-        not hostname
-        or parts.path
-        or parts.query
-        or parts.fragment
-        or parts.username is not None
-        or parts.password is not None
-        or parts.netloc != cleaned
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="invalid Host header; configure CERTGUARD_PUBLIC_URL",
-        )
+        raise _reject()
+
+    port_str: str | None = None
+    if cleaned.startswith("["):
+        end_bracket = cleaned.find("]")
+        if end_bracket <= 1:
+            raise _reject()
+        host_part = cleaned[1:end_bracket]
+        remainder = cleaned[end_bracket + 1 :]
+        if remainder:
+            if not remainder.startswith(":"):
+                raise _reject()
+            port_str = remainder[1:]
+        try:
+            ipaddress.IPv6Address(host_part)
+        except ValueError as exc:
+            raise _reject() from exc
+    else:
+        if ":" in cleaned:
+            host_part, sep, port_str = cleaned.partition(":")
+            if not sep or ":" in port_str:
+                raise _reject()
+        else:
+            host_part = cleaned
+        if not host_part or len(host_part) > 253 or host_part.endswith("."):
+            raise _reject()
+        labels = host_part.split(".")
+        if any(not _HOST_LABEL_RE.fullmatch(label) for label in labels):
+            raise _reject()
+
+    if port_str is not None:
+        if not port_str.isdigit():
+            raise _reject()
+        port_num = int(port_str)
+        if port_num < 1 or port_num > 65535:
+            raise _reject()
     return cleaned
 
 

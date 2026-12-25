@@ -25,15 +25,24 @@ def validate_webhook_url(raw_url: str) -> str:
     if not isinstance(raw_url, str):
         raise TypeError("webhook_url must be a string")
     cleaned = raw_url.strip()
-    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+    if (
+        not cleaned
+        or "\\" in cleaned
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+    ):
         raise ValueError("webhook_url must not be blank or contain whitespace")
     parts = urlsplit(cleaned)
     try:
         hostname = parts.hostname
-        _ = parts.port
+        port = parts.port
     except ValueError as exc:
         raise ValueError("webhook_url must be a valid http or https URL") from exc
     if parts.scheme not in {"http", "https"} or not hostname:
+        raise ValueError("webhook_url must be a valid http or https URL")
+    if port is not None and port == 0:
+        raise ValueError("webhook_url must be a valid http or https URL")
+    hostport = parts.netloc.rsplit("@", 1)[-1]
+    if hostport.endswith(":"):
         raise ValueError("webhook_url must be a valid http or https URL")
     return cleaned
 

@@ -466,13 +466,34 @@ async def test_join_token_validates_host_header_when_public_url_unset(tmp_path: 
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="https://test"
         ) as client:
-            for bad_host in ("evil.example/x", "evil.com';id #", "user@evil.example", "evil.example?a=1"):
+            for bad_host in (
+                "evil.example/x",
+                "evil.com';id #",
+                "user@evil.example",
+                "evil.example?a=1",
+                "evil.com:0",
+                "evil.com:",
+                "evil.com`id`",
+                "evil.com$(id)",
+                "evil.com|id",
+                "evil.com&id",
+                "evil.com\\path",
+                "foo,bar",
+                "foo%2fbar",
+                "host..example.com",
+                "-bad",
+            ):
                 res = await client.post(
                     "/api/agents/join-tokens",
                     headers={"Host": bad_host},
                     json={"ttl_seconds": 300},
                 )
                 assert res.status_code == 400, f"expected 400 for Host={bad_host!r}, got {res.status_code}"
+
+            agents_after_bad = (await client.get("/api/agents")).json()
+            assert agents_after_bad["pending_tokens"] == []
+            audits_after_bad = (await client.get("/api/audit-logs?q=join_token_created")).json()["items"]
+            assert audits_after_bad == []
 
             good = await client.post(
                 "/api/agents/join-tokens",
