@@ -265,6 +265,14 @@ class CertificateRequest(Base):
         ForeignKey("agents.id"),
         nullable=False,
     )
+    rate_limit_override_granted_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(),
+        nullable=True,
+    )
+    rate_limit_override_actor: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime(),
         nullable=False,
@@ -430,4 +438,32 @@ class AuditLog(Base):
         UTCDateTime(),
         nullable=False,
         default=utc_now,
+    )
+
+
+class ControllerSettings(Base):
+    __tablename__ = "controller_settings"
+    __table_args__ = (
+        CheckConstraint("id = 'default'", name="singleton_default"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default="default")
+    cloudflare_api_token_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cloudflare_zone_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    delegated_cname_rules_json: Mapped[list[dict[str, str]]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+    )
+    caa_preflight_default_enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+    )
+    webhook_url_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
     )

@@ -2218,3 +2218,50 @@ async def test_issuance_stale_generation_does_not_bump_deployment_epoch(
             inst = await session.get(ServerCertificateInstance, "inst-1")
             assert inst is not None
             assert inst.deployment_epoch == 1
+
+
+async def test_persisted_rate_limit_override_and_set_solver(tmp_path: Path) -> None:
+    from certguard.controller.acme.ratelimit import compute_identifiers_hash
+
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    clock = _MutableClock(now)
+    async with await _init_store(tmp_path) as store:
+        await _seed_instance(store, now=now, identifiers=("example.com",))
+        async with store.write() as session:
+            ident_hash = compute_identifiers_hash(("example.com",))
+            for idx in range(5):
+                session.add(
+                    RateLimitBucket(
+                        id=f"rl-{idx}",
+                        identifiers_hash=ident_hash,
+                        ca_environment="production",
+                        issued_at=now - timedelta(days=1, minutes=idx),
+                        ari_exempt=False,
+                        operator_override=False,
+                    )
+                )
+
+        acme = _FakeAcme(store, clock)
+        solver1 = _FakeSolver(store, propagate=True)
+        solver2 = _FakeSolver(store, propagate=True)
+        loop = IssuanceLoop(store, acme, solver1, caa_resolver=_allow_caa, clock=clock)
+
+        blocked = await loop.run_once()
+        assert blocked.rate_limited == 1
+        assert blocked.orders_created == 0
+
+        async with store.write() as session:
+            req = (await session.execute(select(CertificateRequest))).scalar_one()
+            req.rate_limit_override_granted_at = now
+            req.rate_limit_override_actor = "operator:dashboard"
+
+        loop.set_solver(solver2)
+        unblocked = await loop.run_once()
+        assert unblocked.rate_limited == 0
+        assert unblocked.orders_created == 1
+        assert len(solver1.presented) == 0
+        assert len(solver2.presented) == 1
+        async with store.read() as session:
+            buckets = list((await session.execute(select(RateLimitBucket))).scalars().all())
+            assert any(b.operator_override is True and b.order_id is not None for b in buckets)
+
