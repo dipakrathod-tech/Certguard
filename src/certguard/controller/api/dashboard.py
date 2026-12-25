@@ -624,8 +624,6 @@ async def _load_instance_bundles(
         if cert.instance_id not in latest_issued_by_inst:
             latest_issued_by_inst[cert.instance_id] = (cert, int(req_gen))
 
-    # Fetch only the latest applied deployment event and latest stale-skip event per instance
-    # via SQL window functions so large audit_logs tables never load thousands of rows.
     applied_rn = (
         func.row_number()
         .over(
