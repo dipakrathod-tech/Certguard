@@ -11,6 +11,7 @@ from certguard.controller.crypto import AgentCA, SecretBox
 from certguard.controller.db.models import Base, ControllerSettings
 from certguard.controller.db.store import Store
 from certguard.controller.dns.caa import CaaQueryResponse
+from certguard.controller.dns.cloudflare import CloudflareDnsSolver
 from certguard.controller.notify import WebhookNotifier
 
 
@@ -145,6 +146,89 @@ async def test_providers_encrypts_secrets_runs_caa_and_tests_webhook(
             assert cleared.status_code == 200
             assert cleared.json()["cloudflare_api_token_configured"] is False
             assert cleared.json()["solver_configured"] is False
+    finally:
+        await store.dispose()
+
+
+async def test_providers_closes_replaced_solvers_rejects_bad_inputs_and_fails_on_undecryptable_zone_edit(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "prov_r4.db"
+    store = Store(f"sqlite+aiosqlite:///{db_path}")
+    async with store._engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    cfg = ControllerConfig(database_url=f"sqlite+aiosqlite:///{db_path}", data_dir=tmp_path)
+    box = SecretBox({"k1": os.urandom(32)}, "k1")
+    app = create_app(cfg, store=store, agent_ca=AgentCA.generate(), secret_box=box)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://test"
+        ) as client:
+            r1 = await client.put("/api/providers", json={"cloudflare_api_token": "tok-1"})
+            assert r1.status_code == 200
+            s1 = app.state.solver
+            assert isinstance(s1, CloudflareDnsSolver)
+
+            r2 = await client.put("/api/providers", json={"cloudflare_api_token": "tok-2"})
+            assert r2.status_code == 200
+            s2 = app.state.solver
+            assert isinstance(s2, CloudflareDnsSolver)
+            assert s1._client.is_closed is True
+
+            r3 = await client.put("/api/providers", json={"cloudflare_api_token": None})
+            assert r3.status_code == 200
+            assert s2._client.is_closed is True
+
+            for bad_payload in (
+                {"cloudflare_api_token": "tok\r\nX-Evil: 1"},
+                {"cloudflare_api_token": "tok with space"},
+                {"cloudflare_zone_id": "zone\r\nbad"},
+                {"cloudflare_zone_id": "zone/bad"},
+                {
+                    "delegated_cname_rules": [
+                        {"source_suffix": "*.example.com", "target_zone": "acme-verify.net"}
+                    ]
+                },
+                {
+                    "delegated_cname_rules": [
+                        {"source_suffix": "foo/bar?x=1", "target_zone": "acme-verify.net"}
+                    ]
+                },
+                {
+                    "delegated_cname_rules": [
+                        {"source_suffix": "example.com", "target_zone": "https://verify.net/bad"}
+                    ]
+                },
+                {"delegated_cname_rules": None},
+                {"caa_preflight_default_enabled": None},
+                {"webhook_url": "https://999.999.999.999/hook"},
+                {"webhook_url": "https://xn--/hook"},
+            ):
+                bad = await client.put("/api/providers", json=bad_payload)
+                assert bad.status_code == 422, f"{bad_payload!r} -> {bad.status_code}: {bad.text}"
+
+            ok = await client.put(
+                "/api/providers",
+                json={"cloudflare_api_token": "tok-ok", "cloudflare_zone_id": "zone-1"},
+            )
+            assert ok.status_code == 200
+            live_solver = app.state.solver
+            assert isinstance(live_solver, CloudflareDnsSolver)
+            assert live_solver._zone_id == "zone-1"
+
+            async with store.write() as session:
+                row = await session.get(ControllerSettings, "default")
+                assert row is not None
+                row.cloudflare_api_token_enc = "not-valid-ciphertext"
+
+            desync = await client.put("/api/providers", json={"cloudflare_zone_id": "zone-2"})
+            assert desync.status_code == 500
+            async with store.read() as session:
+                row_after = await session.get(ControllerSettings, "default")
+                assert row_after is not None
+                assert row_after.cloudflare_zone_id == "zone-1"
+            assert live_solver._zone_id == "zone-1"
+            await live_solver.aclose()
     finally:
         await store.dispose()
 
