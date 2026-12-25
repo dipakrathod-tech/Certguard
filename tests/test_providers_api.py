@@ -282,17 +282,12 @@ async def test_solver_lifecycle_restart_runtime_put_clear_and_zone_edit(
     # 2. Updating zone_id when secret_box is None must not wipe app.state.solver.
     store2 = Store(cfg.database_url)
     async with store2.write() as session:
-        session.add(
-            ControllerSettings(
-                id="default",
-                cloudflare_api_token_enc=box.encrypt(
-                    b"cf-secret", context=b"certguard:cloudflare:api-token"
-                ),
-                delegated_cname_rules_json=[],
-                caa_preflight_default_enabled=True,
-                updated_at=now,
-            )
+        existing = await session.get(ControllerSettings, "default")
+        assert existing is not None
+        existing.cloudflare_api_token_enc = box.encrypt(
+            b"cf-secret", context=b"certguard:cloudflare:api-token"
         )
+        existing.updated_at = now
     keep_solver = _RecordingSolver()
     app_no_box = create_app(
         cfg,

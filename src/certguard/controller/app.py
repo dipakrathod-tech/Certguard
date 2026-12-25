@@ -111,10 +111,19 @@ def create_app(
 
     issuance_loop: IssuanceLoop | None = None
     ari_loop: AriLoop | None = None
+    stop_event_ref: dict[str, asyncio.Event | None] = {"value": None}
+    tasks: list[asyncio.Task[None]] = []
+    app_ref: dict[str, FastAPI] = {}
 
     def _wake_issuance() -> asyncio.Future[None] | None:
-        if issuance_loop is not None:
-            issuance_loop.wake()
+        current_app = app_ref.get("app")
+        current_loop = (
+            getattr(current_app.state, "issuance_loop", None)
+            if current_app is not None
+            else issuance_loop
+        )
+        if current_loop is not None:
+            current_loop.wake()
         return None
 
     async def _on_csr_accepted() -> None:
@@ -150,6 +159,33 @@ def create_app(
             on_state_change=_schedule_notify,
         )
 
+    def _apply_solver(new_solver: ChallengeSolver | None) -> IssuanceLoop | None:
+        current_app = app_ref["app"]
+        current_app.state.solver = new_solver
+        current_loop: IssuanceLoop | None = current_app.state.issuance_loop
+        if current_loop is not None:
+            current_loop.set_solver(new_solver)
+            if new_solver is not None:
+                current_loop.wake()
+            return current_loop
+        active_acme: ACMEProvider | None = getattr(current_app.state, "acme", None)
+        if new_solver is None or active_acme is None:
+            return None
+        new_loop = IssuanceLoop(
+            active_store,
+            active_acme,
+            new_solver,
+            ca_domain=config.ca_domain,
+            caa_resolver=getattr(current_app.state, "caa_resolver", None),
+            poll_interval_seconds=issuance_poll_interval_seconds,
+            on_state_change=_schedule_notify,
+        )
+        current_app.state.issuance_loop = new_loop
+        active_stop = stop_event_ref["value"]
+        if active_stop is not None and not active_stop.is_set():
+            tasks.append(asyncio.create_task(new_loop.run(active_stop)))
+        return new_loop
+
     if ari_client is not None and config.acme_directory_url is not None:
         ari_loop = AriLoop(
             active_store,
@@ -161,20 +197,22 @@ def create_app(
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        if _app.state.solver is None and active_secret_box is not None:
-            await _hydrate_persisted_solver(_app, active_store, active_secret_box, issuance_loop)
         stop_event = asyncio.Event()
-        tasks: list[asyncio.Task[None]] = [
-            asyncio.create_task(active_hub.run_revocation_sweep(stop_event))
-        ]
-        if issuance_loop is not None:
-            tasks.append(asyncio.create_task(issuance_loop.run(stop_event)))
+        stop_event_ref["value"] = stop_event
+        tasks.clear()
+        if _app.state.solver is None and active_secret_box is not None:
+            await _hydrate_persisted_solver(_app, active_store, active_secret_box)
+        tasks.append(asyncio.create_task(active_hub.run_revocation_sweep(stop_event)))
+        active_issuance_loop: IssuanceLoop | None = _app.state.issuance_loop
+        if active_issuance_loop is not None:
+            tasks.append(asyncio.create_task(active_issuance_loop.run(stop_event)))
         if ari_loop is not None:
             tasks.append(asyncio.create_task(ari_loop.run(stop_event)))
         try:
             yield
         finally:
             stop_event.set()
+            stop_event_ref["value"] = None
             await active_hub.close_all()
             for task in tasks:
                 task.cancel()
@@ -198,6 +236,7 @@ def create_app(
                 await active_store.dispose()
 
     app = FastAPI(title="Certguard Controller", lifespan=_lifespan)
+    app_ref["app"] = app
     app.state.config = config
     app.state.store = active_store
     app.state.agent_ca = active_ca
@@ -209,6 +248,7 @@ def create_app(
     app.state.notifier = notifier if notifier is not None else WebhookNotifier()
     app.state.issuance_loop = issuance_loop
     app.state.ari_loop = ari_loop
+    app.state.apply_solver = _apply_solver
     app.include_router(agents_router)
     app.include_router(dashboard_router)
     app.include_router(providers_router)
@@ -253,7 +293,6 @@ async def _hydrate_persisted_solver(
     app: FastAPI,
     store: Store,
     secret_box: SecretBox,
-    issuance_loop: IssuanceLoop | None,
 ) -> None:
     from sqlalchemy.exc import OperationalError, ProgrammingError
 
@@ -279,9 +318,7 @@ async def _hydrate_persisted_solver(
         logger.exception("failed to decrypt persisted Cloudflare API token on startup")
         return
     loaded_solver = CloudflareDnsSolver(token, zone_id=row.cloudflare_zone_id)
-    app.state.solver = loaded_solver
-    if issuance_loop is not None:
-        issuance_loop.set_solver(loaded_solver)
+    app.state.apply_solver(loaded_solver)
 
 
 async def _notify_and_ignore(hub: AgentHub, agent_id: str) -> None:
