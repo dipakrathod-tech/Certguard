@@ -100,13 +100,38 @@ async def test_providers_encrypts_secrets_runs_caa_and_tests_webhook(
             # Invalid CAA inputs return 400 rather than 502 or unhandled DNS errors.
             for bad_body in (
                 {"identifier": "   "},
+                {"identifier": "example.com", "ca_domain": ""},
                 {"identifier": "example.com", "ca_domain": "   "},
                 {"identifier": "foo..bar"},
                 {"identifier": f"{'a' * 64}.example.com"},
                 {"identifier": "http://example.com"},
+                {"identifier": "-example.com"},
+                {"identifier": "example-.com"},
+                {"identifier": "a*b.example.com"},
+                {"identifier": "*.*.example.com"},
+                {"identifier": "evil;id.example.com"},
+                {"identifier": "evil`id`.example.com"},
+                {"identifier": "evil$x.example.com"},
+                {"identifier": "evil|id.example.com"},
+                {"identifier": "evil!x.example.com"},
+                {"identifier": "a_b.example.com"},
+                {"identifier": "example.com", "ca_domain": "-ca.example"},
+                {"identifier": "example.com", "ca_domain": "ca-.example"},
+                {"identifier": "example.com", "ca_domain": "*.letsencrypt.org"},
+                {"identifier": "example.com", "ca_domain": "letsencrypt.org;id"},
+                {"identifier": "example.com", "ca_domain": "ca`id`.org"},
+                {"identifier": "example.com", "ca_domain": "ca$x.org"},
+                {"identifier": "example.com", "ca_domain": "ca|id.org"},
+                {"identifier": "example.com", "ca_domain": "ca!x.org"},
             ):
                 bad_caa = await client.post("/api/providers/caa-check", json=bad_body)
                 assert bad_caa.status_code == 400, f"{bad_body!r} -> {bad_caa.status_code}: {bad_caa.text}"
+
+            caa_default_null = await client.post(
+                "/api/providers/caa-check",
+                json={"identifier": "example.com", "ca_domain": None},
+            )
+            assert caa_default_null.status_code == 200
 
             # Webhook test invokes notifier without exposing URL in response.
             wh = await client.post("/api/providers/webhook/test")

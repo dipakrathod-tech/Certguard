@@ -10,6 +10,7 @@ from certguard.controller.dns import (
     check_caa_preflight,
     parse_caa_value,
 )
+from certguard.controller.dns.caa import CaaInvalidInputError
 
 ACCOUNT_URI = "https://acme-v02.api.letsencrypt.org/acme/acct/123456"
 
@@ -383,3 +384,36 @@ async def test_invalid_identifier_raises_caa_lookup_error() -> None:
         await check_caa_preflight("  ", resolver=resolver)
     with pytest.raises(CaaLookupError):
         await check_caa_preflight("*.", resolver=resolver)
+
+
+@pytest.mark.parametrize(
+    ("identifier", "ca_domain"),
+    [
+        ("-example.com", "letsencrypt.org"),
+        ("example-.com", "letsencrypt.org"),
+        ("a*b.example.com", "letsencrypt.org"),
+        ("sub.*.example.com", "letsencrypt.org"),
+        ("*.*.example.com", "letsencrypt.org"),
+        ("evil;id.example.com", "letsencrypt.org"),
+        ("evil`id`.example.com", "letsencrypt.org"),
+        ("evil$x.example.com", "letsencrypt.org"),
+        ("evil|id.example.com", "letsencrypt.org"),
+        ("evil!x.example.com", "letsencrypt.org"),
+        ("a_b.example.com", "letsencrypt.org"),
+        ("example.com", "-ca.example"),
+        ("example.com", "ca-.example"),
+        ("example.com", "*.letsencrypt.org"),
+        ("example.com", "letsencrypt.org;id"),
+        ("example.com", "ca`id`.org"),
+        ("example.com", "ca$x.org"),
+        ("example.com", "ca|id.org"),
+        ("example.com", "ca!x.org"),
+    ],
+)
+async def test_invalid_dns_and_ca_labels_rejected(
+    identifier: str,
+    ca_domain: str,
+) -> None:
+    _, resolver = _make_resolver({})
+    with pytest.raises(CaaInvalidInputError):
+        await check_caa_preflight(identifier, ca_domain=ca_domain, resolver=resolver)

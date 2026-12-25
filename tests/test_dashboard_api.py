@@ -464,7 +464,8 @@ async def test_join_token_validates_host_header_when_public_url_unset(tmp_path: 
     )
     try:
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="https://test"
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="https://test",
         ) as client:
             for bad_host in (
                 "evil.example/x",
@@ -482,6 +483,16 @@ async def test_join_token_validates_host_header_when_public_url_unset(tmp_path: 
                 "foo%2fbar",
                 "host..example.com",
                 "-bad",
+                "[fe80::1%eth0]:8443",
+                "[fe80::1%25eth0]:8443",
+                "[::1%lo0]",
+                "[fe80::1%]",
+                "999.999.999.999",
+                "256.0.0.1:8443",
+                "01.02.03.04",
+                "1.2.3",
+                "1.2.3.4.5",
+                "12345",
             ):
                 res = await client.post(
                     "/api/agents/join-tokens",
@@ -489,6 +500,32 @@ async def test_join_token_validates_host_header_when_public_url_unset(tmp_path: 
                     json={"ttl_seconds": 300},
                 )
                 assert res.status_code == 400, f"expected 400 for Host={bad_host!r}, got {res.status_code}"
+
+            res_sup = await client.post(
+                "/api/agents/join-tokens",
+                headers=[(b"host", b"example.com:\xb2")],
+                json={"ttl_seconds": 300},
+            )
+            assert res_sup.status_code == 400, (
+                f"expected 400 for latin-1 Host='example.com:\\u00b2', got {res_sup.status_code}"
+            )
+
+            from fastapi import HTTPException
+
+            from certguard.controller.api.dashboard import _validate_host_header
+
+            for bad_unicode_host in (
+                "example.com:\u00b2",
+                "example.com:\u0668\u0664\u0664\u0663",
+                "example.com:\uff18\uff10",
+                "[::1]:\u0668\u0664\u0664\u0663",
+            ):
+                try:
+                    _validate_host_header(bad_unicode_host)
+                except HTTPException as exc:
+                    assert exc.status_code == 400
+                else:
+                    raise AssertionError(f"expected 400 for Host={bad_unicode_host!r}")
 
             agents_after_bad = (await client.get("/api/agents")).json()
             assert agents_after_bad["pending_tokens"] == []
@@ -502,6 +539,14 @@ async def test_join_token_validates_host_header_when_public_url_unset(tmp_path: 
             )
             assert good.status_code == 201
             assert good.json()["controller_url"] == "https://certs.example.internal:8443"
+
+            ipv4 = await client.post(
+                "/api/agents/join-tokens",
+                headers={"Host": "127.0.0.1:8443"},
+                json={"ttl_seconds": 300},
+            )
+            assert ipv4.status_code == 201
+            assert ipv4.json()["controller_url"] == "https://127.0.0.1:8443"
 
             ipv6 = await client.post(
                 "/api/agents/join-tokens",
