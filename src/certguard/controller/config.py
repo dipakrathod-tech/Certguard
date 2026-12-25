@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import math
 import os
 import ssl
@@ -9,11 +10,29 @@ from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
 
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from certguard.controller.acme.provider import generate_account_key_pem
 from certguard.controller.crypto import AgentCA, SecretBox
 
 _AGENT_CA_CONTEXT = b"certguard:agent-ca:key"
+_ACME_ACCOUNT_CONTEXT = b"certguard:acme-account:key"
+
+
+def _parse_bool_env(name: str, raw: str | None, *, default: bool = False) -> bool:
+    if raw is None or raw == "":
+        return default
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes"}:
+        return True
+    if normalized in {"0", "false", "no"}:
+        return False
+    raise ValueError(f"{name} must be a boolean (1/0, true/false, yes/no)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +46,10 @@ class ControllerConfig:
     acme_directory_url: str | None = None
     ca_domain: str = "letsencrypt.org"
     acme_ssl_ca_path: Path | None = None
+    acme_account_key_envelope_path: Path | None = None
+    acme_account_metadata_path: Path | None = None
+    acme_contact_emails: tuple[str, ...] = ()
+    acme_tos_agreed: bool = False
     tls_cert_path: Path | None = None
     tls_key_path: Path | None = None
     agent_ca_cert_path: Path | None = None
@@ -59,6 +82,25 @@ class ControllerConfig:
                 or value <= 0
             ):
                 raise ValueError(f"{label} must be a positive finite number")
+        if self.acme_directory_url is not None:
+            url = self.acme_directory_url
+            if (
+                not isinstance(url, str)
+                or not url
+                or url != url.strip()
+                or any(ch.isspace() for ch in url)
+            ):
+                raise ValueError(
+                    "acme_directory_url must be a non-empty http:// or https:// URL without whitespace"
+                )
+            parts = urlsplit(url)
+            if parts.scheme not in {"http", "https"} or not parts.netloc:
+                raise ValueError("acme_directory_url must be an http:// or https:// URL")
+        for email in self.acme_contact_emails:
+            if not isinstance(email, str) or not email or any(ch.isspace() for ch in email):
+                raise ValueError(
+                    "acme_contact_emails entries must be non-empty strings without whitespace"
+                )
 
     @property
     def resolved_agent_ca_cert_path(self) -> Path:
@@ -76,6 +118,22 @@ class ControllerConfig:
             else self.data_dir / "agent-ca.key.enc"
         )
 
+    @property
+    def resolved_acme_account_key_envelope_path(self) -> Path:
+        return (
+            self.acme_account_key_envelope_path
+            if self.acme_account_key_envelope_path is not None
+            else self.data_dir / "acme-account.key.enc"
+        )
+
+    @property
+    def resolved_acme_account_metadata_path(self) -> Path:
+        return (
+            self.acme_account_metadata_path
+            if self.acme_account_metadata_path is not None
+            else self.data_dir / "acme-account.json"
+        )
+
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> ControllerConfig:
         source = os.environ if env is None else env
@@ -85,6 +143,11 @@ class ControllerConfig:
             raw = source.get(name)
             return Path(raw) if raw else None
 
+        raw_contacts = source.get("CERTGUARD_ACME_CONTACT_EMAILS", "")
+        contact_emails = tuple(
+            entry.strip() for entry in raw_contacts.split(",") if entry.strip()
+        )
+
         return cls(
             database_url=source.get("DATABASE_URL", "sqlite+aiosqlite:////data/app.db"),
             data_dir=data_dir,
@@ -93,6 +156,16 @@ class ControllerConfig:
             acme_directory_url=source.get("CERTGUARD_ACME_DIRECTORY_URL") or None,
             ca_domain=source.get("CERTGUARD_CA_DOMAIN", "letsencrypt.org"),
             acme_ssl_ca_path=_opt_path("CERTGUARD_ACME_SSL_CA_PATH"),
+            acme_account_key_envelope_path=_opt_path(
+                "CERTGUARD_ACME_ACCOUNT_KEY_ENVELOPE_PATH"
+            ),
+            acme_account_metadata_path=_opt_path("CERTGUARD_ACME_ACCOUNT_METADATA_PATH"),
+            acme_contact_emails=contact_emails,
+            acme_tos_agreed=_parse_bool_env(
+                "CERTGUARD_ACME_TOS_AGREED",
+                source.get("CERTGUARD_ACME_TOS_AGREED"),
+                default=False,
+            ),
             tls_cert_path=_opt_path("CERTGUARD_TLS_CERT_PATH"),
             tls_key_path=_opt_path("CERTGUARD_TLS_KEY_PATH"),
             agent_ca_cert_path=_opt_path("CERTGUARD_AGENT_CA_CERT_PATH"),
@@ -114,6 +187,129 @@ class ControllerConfig:
 
 
 _AGENT_CA_PROCESS_LOCK = threading.Lock()
+_ACME_ACCOUNT_PROCESS_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True, slots=True)
+class PersistedAcmeAccount:
+    """Decrypted ACME account key and optional cached account registration URL."""
+
+    account_key_pem: bytes
+    account_url: str | None
+    directory_url: str
+
+
+def build_acme_ssl_context(config: ControllerConfig) -> ssl.SSLContext | None:
+    """Build an optional TLS client context trusting config.acme_ssl_ca_path."""
+    ca_path = config.acme_ssl_ca_path
+    if ca_path is None:
+        return None
+    if not ca_path.is_file():
+        raise ValueError(f"ACME SSL CA bundle not found: {ca_path}")
+    try:
+        return ssl.create_default_context(cafile=str(ca_path))
+    except (OSError, ssl.SSLError) as exc:
+        raise ValueError(f"failed to load ACME SSL CA bundle {ca_path}: {exc}") from exc
+
+
+def _validate_p256_private_key_pem(key_pem: bytes) -> None:
+    try:
+        key = serialization.load_pem_private_key(key_pem, password=None)
+    except (TypeError, ValueError, UnsupportedAlgorithm) as exc:
+        raise ValueError("ACME account key must be an unencrypted valid PEM private key") from exc
+    is_p256 = isinstance(key, ec.EllipticCurvePrivateKey) and isinstance(
+        key.curve, ec.SECP256R1
+    )
+    if not is_p256:
+        raise ValueError("ACME account key must be an ECDSA P-256 (secp256r1) private key")
+
+
+def load_or_create_acme_account(
+    config: ControllerConfig,
+    secret_box: SecretBox,
+) -> PersistedAcmeAccount:
+    """Load the encrypted ACME account key and cached URL, or create a new P-256 key."""
+    if config.acme_directory_url is None:
+        raise ValueError("acme_directory_url is required to load or create an ACME account")
+
+    envelope_path = config.resolved_acme_account_key_envelope_path
+    metadata_path = config.resolved_acme_account_metadata_path
+    envelope_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = envelope_path.parent / ".acme-account.lock"
+
+    with _ACME_ACCOUNT_PROCESS_LOCK:
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            if envelope_path.is_file():
+                envelope = envelope_path.read_text(encoding="ascii").strip()
+                key_pem = secret_box.decrypt(envelope, context=_ACME_ACCOUNT_CONTEXT)
+                _validate_p256_private_key_pem(key_pem)
+            else:
+                key_pem = generate_account_key_pem()
+                envelope = secret_box.encrypt(key_pem, context=_ACME_ACCOUNT_CONTEXT)
+                _write_file_atomic(envelope_path, envelope.encode("ascii") + b"\n", 0o600)
+
+            account_url: str | None = None
+            if metadata_path.is_file():
+                try:
+                    raw_meta = json.loads(metadata_path.read_text(encoding="utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise RuntimeError("corrupt ACME account metadata") from exc
+                if not isinstance(raw_meta, dict):
+                    raise RuntimeError("corrupt ACME account metadata")
+                meta_dir = raw_meta.get("directory_url")
+                meta_url = raw_meta.get("account_url")
+                if (
+                    not isinstance(meta_dir, str)
+                    or not meta_dir.strip()
+                    or not isinstance(meta_url, str)
+                    or not meta_url.strip()
+                ):
+                    raise RuntimeError("corrupt ACME account metadata")
+                if meta_dir == config.acme_directory_url:
+                    account_url = meta_url
+
+            return PersistedAcmeAccount(
+                account_key_pem=key_pem,
+                account_url=account_url,
+                directory_url=config.acme_directory_url,
+            )
+        finally:
+            with suppress(OSError):
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+
+
+def save_acme_account_metadata(
+    config: ControllerConfig,
+    *,
+    directory_url: str,
+    account_url: str,
+) -> None:
+    """Persist ACME account registration metadata atomically."""
+    envelope_path = config.resolved_acme_account_key_envelope_path
+    metadata_path = config.resolved_acme_account_metadata_path
+    envelope_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = envelope_path.parent / ".acme-account.lock"
+    payload = (
+        json.dumps(
+            {"directory_url": directory_url, "account_url": account_url},
+            indent=2,
+            sort_keys=True,
+        ).encode("utf-8")
+        + b"\n"
+    )
+
+    with _ACME_ACCOUNT_PROCESS_LOCK:
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            _write_file_atomic(metadata_path, payload, 0o644)
+        finally:
+            with suppress(OSError):
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
 
 
 def _fsync_dir(directory: Path) -> None:
