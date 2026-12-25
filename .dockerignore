@@ -12,6 +12,9 @@ docs
 build
 dist
 wheels
+web/node_modules
+web/dist
+web/.pnpm-store
 **/*.db
 **/*.db-wal
 **/*.db-shm
