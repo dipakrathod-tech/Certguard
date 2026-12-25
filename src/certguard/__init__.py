@@ -31,9 +31,13 @@ def main(argv: Sequence[str] | None = None) -> None:
             description=controller_parser.description,
         ).parse_args(rest)
         from certguard.controller.app import build_uvicorn_server, create_app
-        from certguard.controller.config import ControllerConfig
+        from certguard.controller.config import (
+            ControllerConfig,
+            validate_startup_auth_policy,
+        )
 
         config = ControllerConfig.from_env()
+        validate_startup_auth_policy(config)
         app = create_app(config)
         server = build_uvicorn_server(app, config)
         server.run()

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import fcntl
+import ipaddress
 import json
+import logging
 import math
 import os
 import ssl
@@ -22,17 +24,59 @@ from certguard.controller.crypto import AgentCA, SecretBox
 
 _AGENT_CA_CONTEXT = b"certguard:agent-ca:key"
 _ACME_ACCOUNT_CONTEXT = b"certguard:acme-account:key"
+logger = logging.getLogger(__name__)
+_TRUE_BOOL_VALUES = frozenset({"1", "true", "yes"})
+_FALSE_BOOL_VALUES = frozenset({"0", "false", "no"})
 
 
 def _parse_bool_env(name: str, raw: str | None, *, default: bool = False) -> bool:
-    if raw is None or raw == "":
+    if raw is None:
         return default
     normalized = raw.strip().lower()
-    if normalized in {"1", "true", "yes"}:
+    if not normalized:
+        return default
+    if normalized in _TRUE_BOOL_VALUES:
         return True
-    if normalized in {"0", "false", "no"}:
+    if normalized in _FALSE_BOOL_VALUES:
         return False
-    raise ValueError(f"{name} must be a boolean (1/0, true/false, yes/no)")
+    raise ValueError(f"{name} must be one of 1/0, true/false, yes/no")
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return True only if host is localhost or a loopback IP address."""
+    candidate = host.strip()
+    if not candidate:
+        return False
+    if candidate.lower() == "localhost":
+        return True
+    if "%" in candidate:
+        return False
+    if candidate.startswith("[") and candidate.endswith("]"):
+        candidate = candidate[1:-1]
+    try:
+        return ipaddress.ip_address(candidate).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_startup_auth_policy(config: ControllerConfig) -> None:
+    """Fail closed when binding an unauthenticated dashboard to a non-loopback host."""
+    if config.admin_token is not None:
+        return
+    if config.allow_unauthenticated_dashboard:
+        logger.warning(
+            "CERTGUARD_ALLOW_UNAUTHENTICATED_DASHBOARD is enabled on host %s",
+            config.host,
+        )
+        return
+    if is_loopback_host(config.host):
+        return
+    raise ValueError(
+        f"Refusing to bind unauthenticated dashboard to non-loopback host {config.host!r}; "
+        "set CERTGUARD_ADMIN_TOKEN (recommended) or "
+        "CERTGUARD_ALLOW_UNAUTHENTICATED_DASHBOARD=1 if protected by an authenticated "
+        "reverse proxy"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +105,9 @@ class ControllerConfig:
     revocation_sweep_seconds: float = 5.0
     heartbeat_persist_seconds: float = 30.0
     max_ws_message_bytes: int = 1_048_576
+    admin_token: str | None = None
+    allow_unauthenticated_dashboard: bool = False
+    session_ttl_seconds: int = 43200
 
     def __post_init__(self) -> None:
         if isinstance(self.port, bool) or not (1 <= self.port <= 65535):
@@ -71,6 +118,17 @@ class ControllerConfig:
             raise ValueError("agent_cert_validity_days must be >= 1")
         if isinstance(self.max_ws_message_bytes, bool) or self.max_ws_message_bytes < 1:
             raise ValueError("max_ws_message_bytes must be >= 1")
+        if self.admin_token is not None:
+            if not self.admin_token:
+                raise ValueError("admin_token must not be empty")
+            if any(ch.isspace() for ch in self.admin_token):
+                raise ValueError("admin_token must not contain whitespace")
+            if len(self.admin_token) < 16:
+                raise ValueError("admin_token must be at least 16 characters")
+        if isinstance(self.session_ttl_seconds, bool) or not (
+            60 <= self.session_ttl_seconds <= 604800
+        ):
+            raise ValueError("session_ttl_seconds must be between 60 and 604800")
         for label, value in (
             ("revocation_sweep_seconds", self.revocation_sweep_seconds),
             ("heartbeat_persist_seconds", self.heartbeat_persist_seconds),
@@ -147,6 +205,8 @@ class ControllerConfig:
         contact_emails = tuple(
             entry.strip() for entry in raw_contacts.split(",") if entry.strip()
         )
+        raw_admin_token = source.get("CERTGUARD_ADMIN_TOKEN")
+        admin_token = None if raw_admin_token is None or raw_admin_token == "" else raw_admin_token
 
         return cls(
             database_url=source.get("DATABASE_URL", "sqlite+aiosqlite:////data/app.db"),
@@ -182,6 +242,15 @@ class ControllerConfig:
             ),
             max_ws_message_bytes=int(
                 source.get("CERTGUARD_MAX_WS_MESSAGE_BYTES", "1048576")
+            ),
+            admin_token=admin_token,
+            allow_unauthenticated_dashboard=_parse_bool_env(
+                "CERTGUARD_ALLOW_UNAUTHENTICATED_DASHBOARD",
+                source.get("CERTGUARD_ALLOW_UNAUTHENTICATED_DASHBOARD"),
+                default=False,
+            ),
+            session_ttl_seconds=int(
+                source.get("CERTGUARD_SESSION_TTL_SECONDS", "43200")
             ),
         )
 

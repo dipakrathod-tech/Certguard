@@ -3,6 +3,7 @@ import {
   FileKey2,
   Globe,
   LayoutDashboard,
+  LogOut,
   ScrollText,
   Server,
   ShieldCheck,
@@ -13,13 +14,16 @@ import { AgentsView } from "@/components/AgentsView"
 import { AuditLogsView } from "@/components/AuditLogsView"
 import { CertificateDetailDrawer } from "@/components/CertificateDetailDrawer"
 import { CertificatesView } from "@/components/CertificatesView"
+import { LoginScreen } from "@/components/LoginScreen"
 import { NewCertificateDialog } from "@/components/NewCertificateDialog"
 import { OverviewView } from "@/components/OverviewView"
 import { ProvidersView } from "@/components/ProvidersView"
+import { Button } from "@/components/ui/button"
 import { ApiError, api } from "@/lib/api"
 import { type ViewId, useRoute } from "@/lib/router"
 import type {
   AgentListResponse,
+  AuthStatusResponse,
   CertificateDetailDto,
   CertificateListResponse,
   OverviewResponse,
@@ -50,6 +54,8 @@ const NAV_ITEMS: {
 
 export function App() {
   const { view, selectedInstanceId, navigate } = useRoute()
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null)
+  const [signingOut, setSigningOut] = useState(false)
   const [overview, setOverview] = useState<OverviewResponse | null>(null)
   const [certs, setCerts] = useState<CertificateListResponse | null>(null)
   const [agentsData, setAgentsData] = useState<AgentListResponse | null>(null)
@@ -63,9 +69,43 @@ export function App() {
   const [newDialogOpen, setNewDialogOpen] = useState(false)
   const [addServerOpen, setAddServerOpen] = useState(false)
 
+  const clearCachedData = useCallback(() => {
+    setOverview(null)
+    setCerts(null)
+    setAgentsData(null)
+    setProvidersData(null)
+    setDetail(null)
+    setLoadError(null)
+    setActionError(null)
+    setNotice(null)
+    setNewDialogOpen(false)
+    setAddServerOpen(false)
+  }, [])
+
+  const isAuthenticated =
+    authStatus !== null && (!authStatus.auth_required || authStatus.authenticated)
+
+  const handleUnauthorized = useCallback(() => {
+    clearCachedData()
+    setAuthStatus({ auth_required: true, authenticated: false })
+  }, [clearCachedData])
+
   useEffect(() => {
     document.documentElement.dataset.theme = "neobrutalism"
   }, [])
+
+  const checkSession = useCallback(async () => {
+    try {
+      setLoadError(null)
+      setAuthStatus(await api.getAuthStatus())
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "Failed to check session")
+    }
+  }, [])
+
+  useEffect(() => {
+    void checkSession()
+  }, [checkSession])
 
   useEffect(() => {
     if (!notice) return
@@ -74,6 +114,7 @@ export function App() {
   }, [notice])
 
   useEffect(() => {
+    if (!isAuthenticated) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (
         event.metaKey ||
@@ -92,7 +133,7 @@ export function App() {
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [navigate])
+  }, [isAuthenticated, navigate])
 
   const loadActiveView = useCallback(async () => {
     try {
@@ -107,11 +148,16 @@ export function App() {
         setProvidersData(await api.getProviders())
       }
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401 && authStatus?.auth_required) {
+        handleUnauthorized()
+        return
+      }
       setLoadError(err instanceof Error ? err.message : "Failed to load data")
     }
-  }, [view])
+  }, [authStatus?.auth_required, handleUnauthorized, view])
 
   useEffect(() => {
+    if (!isAuthenticated) return
     void loadActiveView()
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") {
@@ -119,25 +165,29 @@ export function App() {
       }
     }, 5000)
     return () => window.clearInterval(timer)
-  }, [loadActiveView])
+  }, [isAuthenticated, loadActiveView])
 
   const loadDetail = useCallback(async (id: string) => {
     try {
       setActionError(null)
       setDetail(await api.getCertificateDetail(id))
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401 && authStatus?.auth_required) {
+        handleUnauthorized()
+        return
+      }
       setActionError(err instanceof Error ? err.message : "Failed to load detail")
     }
-  }, [])
+  }, [authStatus?.auth_required, handleUnauthorized])
 
   useEffect(() => {
-    if (view !== "certificates" || !selectedInstanceId) {
+    if (!isAuthenticated || view !== "certificates" || !selectedInstanceId) {
       setDetail(null)
       setActionError(null)
       return
     }
     void loadDetail(selectedInstanceId)
-  }, [view, selectedInstanceId, loadDetail])
+  }, [isAuthenticated, view, selectedInstanceId, loadDetail])
 
   const handleRetryDeploy = async (instanceId: string) => {
     setBusyAction("retry")
@@ -149,6 +199,10 @@ export function App() {
       )
       await Promise.all([loadDetail(instanceId), loadActiveView()])
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401 && authStatus?.auth_required) {
+        handleUnauthorized()
+        return
+      }
       setActionError(err instanceof ApiError ? err.detail : "Retry failed")
     } finally {
       setBusyAction(null)
@@ -167,6 +221,10 @@ export function App() {
       )
       await Promise.all([loadDetail(instanceId), loadActiveView()])
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401 && authStatus?.auth_required) {
+        handleUnauthorized()
+        return
+      }
       setActionError(err instanceof ApiError ? err.detail : "Override failed")
     } finally {
       setBusyAction(null)
@@ -181,10 +239,62 @@ export function App() {
       setNotice(`Revoked agent ${agentId.slice(0, 12)} and closed active session.`)
       await loadActiveView()
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401 && authStatus?.auth_required) {
+        handleUnauthorized()
+        return
+      }
       setLoadError(err instanceof ApiError ? err.detail : "Revoke failed")
     } finally {
       setBusyAgentId(null)
     }
+  }
+
+  const handleSignOut = async () => {
+    setSigningOut(true)
+    try {
+      const next = await api.signOut()
+      clearCachedData()
+      setAuthStatus(next)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401 && authStatus?.auth_required) {
+        handleUnauthorized()
+        return
+      }
+      setLoadError(err instanceof Error ? err.message : "Failed to sign out")
+    } finally {
+      setSigningOut(false)
+    }
+  }
+
+  if (authStatus === null) {
+    return (
+      <div className="flex min-h-screen w-screen flex-col items-center justify-center gap-3 bg-[var(--background)] p-4 text-[var(--foreground)]">
+        <div className="font-mono text-xs text-[var(--muted-foreground)]">
+          Checking session.
+        </div>
+        {loadError && (
+          <div className="flex flex-col items-center gap-2">
+            <div className="rounded-[var(--radius-control)] border border-[var(--status-error-border)] bg-[var(--status-error-bg)] px-3 py-2 font-mono text-[11px] text-[var(--status-error-fg)]">
+              {loadError}
+            </div>
+            <Button variant="secondary" size="sm" onClick={() => void checkSession()}>
+              Retry
+            </Button>
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  if (authStatus.auth_required && !authStatus.authenticated) {
+    return (
+      <LoginScreen
+        onAuthenticated={(next) => {
+          setLoadError(null)
+          setAuthStatus(next)
+        }}
+      />
+    )
   }
 
   const drawerOpen = view === "certificates" && selectedInstanceId !== null
@@ -247,6 +357,19 @@ export function App() {
             <span>challenge</span>
             <span className="font-medium text-[var(--foreground)]">dns-01</span>
           </div>
+          {authStatus.auth_required && authStatus.authenticated && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              className="mt-2.5 w-full font-sans"
+              disabled={signingOut}
+              onClick={() => void handleSignOut()}
+            >
+              <LogOut className="size-3" aria-hidden="true" />
+              {signingOut ? "Signing out." : "Sign out"}
+            </Button>
+          )}
         </div>
       </aside>
 
