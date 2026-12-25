@@ -75,3 +75,18 @@ jobs:
 
       - name: Build web dashboard
         run: pnpm --dir web run build
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t certguard:ci .
+
+      - name: Verify runtime user is certguard
+        run: |
+          docker run --rm --entrypoint id certguard:ci
+          runtime_user="$(docker run --rm --entrypoint id certguard:ci -un)"
+          test "${runtime_user}" = "certguard"
