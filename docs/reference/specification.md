@@ -101,12 +101,13 @@ Each fact has one owning table. `OutboxMessage` does not exist in this design. I
 | `Agent` | Registered target server identity | `id`, `hostname`, `mtls_fingerprint`, `cert_not_after`, `revoked_at`, `last_heartbeat_at`, `supported_adapters` |
 | `AgentJoinToken` | Single-use bootstrap credential | `id`, `token_hash`, `expires_at`, `consumed_at`, `bound_agent_id` |
 | `ServerCertificateInstance` | Agent binding, monotonic counters, and observed convergence | `id`, `policy_id`, `agent_id`, `desired_generation`, `deployment_epoch`, `observed_generation`, `observed_revision`, `last_attempted_epoch`, `observed_fingerprint_sha256`, `last_error`, `listen_address`, `listen_port`, `sni_hostname`, `adapter` |
-| `CertificateRequest` | One CSR submission tied to an agent session | `id`, `instance_id`, `generation`, `csr_pem`, `public_key_spki_sha256`, `submitted_by_agent_id`, `created_at` |
+| `CertificateRequest` | One CSR submission tied to an agent session | `id`, `instance_id`, `generation`, `csr_pem`, `public_key_spki_sha256`, `submitted_by_agent_id`, `rate_limit_override_granted_at`, `rate_limit_override_actor`, `created_at` |
 | `Order` | One immutable ACME order at the CA | `id`, `request_id`, `order_url`, `status`, `replaces_cert_id`, `expires_at`, `certificate_chain_pem`, `created_at` |
 | `Challenge` | One domain validation task inside an `Order` | `id`, `order_id`, `identifier`, `challenge_type`, `token`, `dns_record_name`, `dns_record_value`, `status`, `last_error` |
 | `IssuedCert` | Active certificate metadata, provenance, and ARI state | `id`, `instance_id`, `order_id`, `cert_id`, `leaf_fingerprint_sha256`, `not_after`, `fullchain_pem`, `ari_next_check_at`, `ari_window_start`, `ari_window_end`, `ari_retry_after`, `ari_explanation_url`, `ca_environment`, `account_url`, `ari_replace_attempted_at`, `ari_replace_rejected_at` |
 | `RateLimitBucket` | Per-identifier issuance accounting | `id`, `identifiers_hash`, `ca_environment`, `issued_at`, `order_id`, `request_id`, `replaces_cert_id`, `ari_exempt`, `operator_override` |
 | `AuditLog` | Immutable history of state transitions and checks | `id`, `actor`, `entity_type`, `entity_id`, `event_type`, `detail_json`, `created_at` |
+| `ControllerSettings` | Singleton encrypted DNS and alert configuration (`id = 'default'`) | `id`, `cloudflare_api_token_enc`, `cloudflare_zone_id`, `delegated_cname_rules_json`, `caa_preflight_default_enabled`, `webhook_url_enc`, `updated_at` |
 
 ## Controller and agent protocol
 
@@ -194,13 +195,13 @@ If the agent restarts with `in_progress_epoch` set in `state.json`, the agent pr
 
 ## Web dashboard views
 
-The MVP dashboard contains five views.
+The MVP dashboard uses the locked **Restrained Technical Neobrutalism** style with **Quiet routine rows** on **Logs and audit**, served statically from `CERTGUARD_WEB_DIST_DIR`. TypeScript DTOs in `web/src/lib/schema.d.ts` are generated from `web/openapi.json` via `scripts/gen_ts_types.py`.
 
-1. **Overview.** Displays counts for active certificates, upcoming renewals, failed deployments, and offline agents. It also displays an activity feed.
-2. **Certificates.** Lists policies and instances with separate **Issuance** (derived from `CertificateRequest`, `Order`, and `Challenge`) and **Deployment** status pills. Selecting a row opens a detail drawer with six lifecycle steps (`CSR generated`, `DNS-01 verified`, `Certificate issued`, `Configuration check passed`, `Reloaded`, and `TLS verified`). The drawer also displays raw error logs, `RateLimitBucket` blocks with an explicit override control, and a **Retry deploy** button that increments `deployment_epoch` without creating an ACME order.
-3. **Servers and agents.** Lists connected agents, heartbeat timestamps, agent certificate expiry, and revoke controls. The **Add server** modal creates a single-use `AgentJoinToken`, embeds controller TLS pinning when needed, and updates live from waiting to connected.
-4. **DNS and providers.** Configures the scoped Cloudflare API token, delegated CNAME alias rules, CAA preflight checks, and one generic webhook URL for failure alerts.
-5. **Logs and audit.** Shows a searchable timeline of ACME orders, `DeploymentReported` outcomes (`verified`, `rolled_back`, `rejected_validation`, and `skipped_stale`), fencing skips, and overrides.
+1. **Overview.** Calls `GET /api/overview` for counts of active certificates, upcoming renewals, failed deployments, offline agents, deployment outcomes, attention queue, and recent activity.
+2. **Certificates.** Calls `GET /api/certificates`, `GET /api/certificates/{instance_id}`, `POST /api/policies`, `PATCH /api/policies/{policy_id}`, `POST /api/certificates`, `POST /api/certificates/{instance_id}/retry-deploy`, and `PUT /api/certificates/{instance_id}/rate-limit-override`. Displays separate derived **Issuance** (`awaiting_csr`, `pending_dns`, `renewing`, `rate_limited`, `issued`, `failed`) and applied **Deployment** (`verified`, `rolled_back`, `rejected_validation`, or `pending` when none applied) pills, keeping `skipped_stale` separate as `last_skipped_stale_at`.
+3. **Servers and agents.** Calls `GET /api/agents`, `POST /api/agents/join-tokens`, `GET /api/agents/join-tokens/{token_id}`, and `POST /api/agents/{agent_id}/revoke`. The **Add server** modal embeds `spki_pin_sha256` and `--token-stdin` and polls every 2 seconds while open.
+4. **DNS and providers.** Calls `GET /api/providers`, `PUT /api/providers`, `POST /api/providers/caa-check`, and `POST /api/providers/webhook/test`. Cloudflare API tokens and webhook URLs are write-only and encrypted at rest with `SecretBox`.
+5. **Logs and audit.** Calls `GET /api/audit-logs` with keyset cursor pagination and `GET /api/audit-logs/export` for streaming filtered JSON downloads. Routine rows render compactly with a square dot while exceptions and overrides display full badges.
 
 ## Delivery phases and branches
 

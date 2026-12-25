@@ -98,10 +98,16 @@ def test_dockerfile_defines_hardened_multistage_build() -> None:
     preamble, stages = _split_stages(instructions)
 
     assert ("ARG", "UV_VERSION=0.13.10") in preamble
-    assert list(stages.keys()) == ["uv", "builder", "runtime"]
+    assert ("ARG", "PNPM_VERSION=12.30.1") in preamble
+    assert list(stages.keys()) == ["uv", "web-builder", "builder", "runtime"]
 
     uv_image, _ = stages["uv"]
     assert uv_image == "ghcr.io/astral-sh/uv:${UV_VERSION}"
+
+    web_image, web_ops = stages["web-builder"]
+    assert web_image == "node:24-slim"
+    assert ("RUN", "pnpm install --frozen-lockfile") in web_ops
+    assert ("RUN", "pnpm build") in web_ops
 
     builder_image, builder_ops = stages["builder"]
     assert builder_image == "python:3.13-slim"
@@ -126,6 +132,7 @@ def test_dockerfile_defines_hardened_multistage_build() -> None:
     assert runtime_image == "python:3.13-slim"
     runtime_env = _parse_env(runtime_ops)
     assert runtime_env["DATABASE_URL"] == "sqlite+aiosqlite:////data/app.db"
+    assert runtime_env["CERTGUARD_WEB_DIST_DIR"] == "/app/web/dist"
     assert runtime_env["PATH"] == "/app/.venv/bin:$PATH"
     assert runtime_env["PYTHONDONTWRITEBYTECODE"] == "1"
     assert runtime_env["PYTHONUNBUFFERED"] == "1"
@@ -133,6 +140,7 @@ def test_dockerfile_defines_hardened_multistage_build() -> None:
     runtime_copies = [val for kw, val in runtime_ops if kw == "COPY"]
     assert runtime_copies == [
         "--from=builder /app/.venv /app/.venv",
+        "--from=web-builder /web/dist /app/web/dist",
         "alembic.ini /app/alembic.ini",
     ]
 
@@ -163,6 +171,9 @@ def test_dockerignore_excludes_secrets_dev_files_and_keeps_build_inputs() -> Non
         "build",
         "dist",
         "wheels",
+        "web/node_modules",
+        "web/dist",
+        "web/.pnpm-store",
         "**/*.db",
         "**/*.db-wal",
         "**/*.db-shm",
