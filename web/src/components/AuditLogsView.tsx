@@ -257,23 +257,23 @@ export function AuditLogsView({ onOpenInstance }: AuditLogsViewProps) {
 
       <Card className="overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left">
+          <table className="w-full table-fixed border-collapse text-left">
             <thead className="bg-[#111111] text-[#f7f5f0]">
               <tr>
                 <th className="w-7 px-2 py-2" aria-label="Expand" />
-                <th className="whitespace-nowrap px-2 py-2 text-[10px] font-semibold uppercase tracking-[0.06em]">
+                <th className="w-[122px] whitespace-nowrap px-2 py-2 text-[10px] font-semibold uppercase tracking-[0.06em]">
                   Timestamp (UTC)
                 </th>
-                <th className="whitespace-nowrap px-2 py-2 text-[10px] font-semibold uppercase tracking-[0.06em]">
+                <th className="w-[205px] whitespace-nowrap px-2 py-2 text-[10px] font-semibold uppercase tracking-[0.06em]">
                   Event type
                 </th>
-                <th className="whitespace-nowrap px-2 py-2 text-[10px] font-semibold uppercase tracking-[0.06em]">
+                <th className="w-[150px] whitespace-nowrap px-2 py-2 text-[10px] font-semibold uppercase tracking-[0.06em]">
                   Domain / Entity
                 </th>
-                <th className="whitespace-nowrap px-2 py-2 text-[10px] font-semibold uppercase tracking-[0.06em]">
+                <th className="w-[116px] whitespace-nowrap px-2 py-2 text-[10px] font-semibold uppercase tracking-[0.06em]">
                   Actor
                 </th>
-                <th className="whitespace-nowrap px-2 py-2 text-[10px] font-semibold uppercase tracking-[0.06em]">
+                <th className="w-[136px] whitespace-nowrap px-2 py-2 text-[10px] font-semibold uppercase tracking-[0.06em]">
                   Outcome
                 </th>
                 <th className="px-2 py-2 text-[10px] font-semibold uppercase tracking-[0.06em]">
@@ -316,21 +316,25 @@ export function AuditLogsView({ onOpenInstance }: AuditLogsViewProps) {
                       </td>
                       <td
                         className={cn(
-                          "whitespace-nowrap px-2 py-[6px] font-mono text-[11px]",
+                          "truncate whitespace-nowrap px-2 py-[6px] font-mono text-[11px]",
                           quietRoutine ? "text-[#111111]" : "font-semibold text-[#111111]",
                         )}
+                        title={row.event_type}
                       >
                         {row.event_type}
                       </td>
                       <td
-                        className="max-w-[205px] truncate whitespace-nowrap px-2 py-[6px] font-mono text-[11px]"
+                        className="truncate whitespace-nowrap px-2 py-[6px] font-mono text-[11px]"
                         title={`${row.domain ?? row.entity_id} (${row.entity_type}:${row.entity_id})`}
                       >
                         <span className={quietRoutine ? "text-[#111111]" : "font-semibold"}>
                           {row.domain ?? row.entity_id}
                         </span>
                       </td>
-                      <td className="max-w-[130px] truncate whitespace-nowrap px-2 py-[6px] font-mono text-[10.5px] text-[#57534e]">
+                      <td
+                        className="truncate whitespace-nowrap px-2 py-[6px] font-mono text-[10.5px] text-[#57534e]"
+                        title={row.actor}
+                      >
                         {row.actor}
                       </td>
                       <td className="whitespace-nowrap px-2 py-[6px]">
@@ -357,7 +361,7 @@ export function AuditLogsView({ onOpenInstance }: AuditLogsViewProps) {
                       </td>
                       <td
                         className={cn(
-                          "max-w-[330px] truncate px-2 py-[6px] text-[11px]",
+                          "truncate px-2 py-[6px] text-[11px]",
                           quietRoutine ? "text-[#44403c]" : "text-[#111111]",
                         )}
                         title={row.summary}
