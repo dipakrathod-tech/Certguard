@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import fcntl
+import math
 import os
 import ssl
+import threading
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 from certguard.controller.crypto import AgentCA, SecretBox
 
@@ -31,6 +36,27 @@ class ControllerConfig:
     revocation_sweep_seconds: float = 5.0
     heartbeat_persist_seconds: float = 30.0
     max_ws_message_bytes: int = 1_048_576
+
+    def __post_init__(self) -> None:
+        if isinstance(self.port, bool) or not (1 <= self.port <= 65535):
+            raise ValueError("port must be between 1 and 65535")
+        if isinstance(self.join_token_ttl_seconds, bool) or self.join_token_ttl_seconds < 1:
+            raise ValueError("join_token_ttl_seconds must be >= 1")
+        if isinstance(self.agent_cert_validity_days, bool) or self.agent_cert_validity_days < 1:
+            raise ValueError("agent_cert_validity_days must be >= 1")
+        if isinstance(self.max_ws_message_bytes, bool) or self.max_ws_message_bytes < 1:
+            raise ValueError("max_ws_message_bytes must be >= 1")
+        for label, value in (
+            ("revocation_sweep_seconds", self.revocation_sweep_seconds),
+            ("heartbeat_persist_seconds", self.heartbeat_persist_seconds),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError(f"{label} must be a positive finite number")
 
     @property
     def resolved_agent_ca_cert_path(self) -> Path:
@@ -83,10 +109,21 @@ class ControllerConfig:
         )
 
 
+_AGENT_CA_PROCESS_LOCK = threading.Lock()
+
+
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(str(directory), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _write_file_atomic(path: Path, data: bytes, mode: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.parent / f".{path.name}.tmp"
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    tmp_path = path.parent / f".{path.name}.{uuid4().hex}.tmp"
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
         os.fchmod(fd, mode)
         view = memoryview(data)
@@ -94,37 +131,54 @@ def _write_file_atomic(path: Path, data: bytes, mode: int) -> None:
             written = os.write(fd, view)
             view = view[written:]
         os.fsync(fd)
-    finally:
+    except BaseException:
         os.close(fd)
+        with suppress(OSError):
+            tmp_path.unlink()
+        raise
+    os.close(fd)
     os.replace(tmp_path, path)
+    _fsync_dir(path.parent)
 
 
 def load_or_create_agent_ca(config: ControllerConfig, secret_box: SecretBox) -> AgentCA:
     """Load the encrypted AgentCA from disk, or generate and seal a new one."""
     cert_path = config.resolved_agent_ca_cert_path
     key_env_path = config.resolved_agent_ca_key_envelope_path
-    cert_exists = cert_path.is_file()
-    key_exists = key_env_path.is_file()
+    cert_path.parent.mkdir(parents=True, exist_ok=True)
+    key_env_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = cert_path.parent / ".agent-ca.lock"
 
-    if cert_exists != key_exists:
-        raise RuntimeError(
-            "AgentCA state is incomplete: both cert and encrypted key envelope must exist"
-        )
+    with _AGENT_CA_PROCESS_LOCK:
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            cert_exists = cert_path.is_file()
+            key_exists = key_env_path.is_file()
 
-    if cert_exists and key_exists:
-        cert_pem = cert_path.read_bytes()
-        envelope = key_env_path.read_text(encoding="ascii").strip()
-        key_pem = secret_box.decrypt(envelope, context=_AGENT_CA_CONTEXT)
-        return AgentCA.from_pem(cert_pem, key_pem)
+            if cert_exists != key_exists:
+                raise RuntimeError(
+                    "AgentCA state is incomplete: both cert and encrypted key envelope must exist"
+                )
 
-    agent_ca = AgentCA.generate()
-    envelope = secret_box.encrypt(
-        agent_ca.export_private_key_pem(),
-        context=_AGENT_CA_CONTEXT,
-    )
-    _write_file_atomic(key_env_path, envelope.encode("ascii") + b"\n", 0o600)
-    _write_file_atomic(cert_path, agent_ca.export_ca_cert_pem(), 0o644)
-    return agent_ca
+            if cert_exists and key_exists:
+                cert_pem = cert_path.read_bytes()
+                envelope = key_env_path.read_text(encoding="ascii").strip()
+                key_pem = secret_box.decrypt(envelope, context=_AGENT_CA_CONTEXT)
+                return AgentCA.from_pem(cert_pem, key_pem)
+
+            agent_ca = AgentCA.generate()
+            envelope = secret_box.encrypt(
+                agent_ca.export_private_key_pem(),
+                context=_AGENT_CA_CONTEXT,
+            )
+            _write_file_atomic(key_env_path, envelope.encode("ascii") + b"\n", 0o600)
+            _write_file_atomic(cert_path, agent_ca.export_ca_cert_pem(), 0o644)
+            return agent_ca
+        finally:
+            with suppress(OSError):
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
 
 
 def build_controller_ssl_context(
