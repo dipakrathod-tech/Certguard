@@ -1,0 +1,42 @@
+name: Feature request
+description: Propose a change or new capability for Certguard.
+labels:
+  - enhancement
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Controller API or loops
+        - Agent runtime or adapter
+        - ACME or DNS-01
+        - Web dashboard
+        - Docker image or packaging
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: Describe the task you cannot complete cleanly today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Describe the behavior, API, CLI flag, or UI change you want.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: List workarounds or other designs you evaluated.
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Link related issues, RFCs, or documentation.
