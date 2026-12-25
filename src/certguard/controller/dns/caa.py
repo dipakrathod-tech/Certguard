@@ -78,6 +78,22 @@ def parse_caa_value(raw_value: str) -> tuple[str, tuple[tuple[str, str], ...]]:
     return issuer, tuple(params)
 
 
+def _validate_dns_labels(domain: str, *, field_name: str) -> None:
+    if (
+        not domain
+        or len(domain) > 253
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) >= 127 or ch in "/\\:?#@," for ch in domain)
+    ):
+        raise CaaInvalidInputError(f"{field_name} must be a non-empty DNS name")
+    labels = domain.split(".")
+    if any(not label or len(label) > 63 for label in labels):
+        raise CaaInvalidInputError(f"{field_name} contains an invalid DNS label")
+    try:
+        dns.name.from_text(domain)
+    except dns.exception.DNSException as exc:
+        raise CaaInvalidInputError(f"{field_name} is not a valid DNS name: {exc}") from exc
+
+
 def _normalize_identifier(identifier: str) -> tuple[str, str, bool]:
     if not isinstance(identifier, str):
         raise CaaInvalidInputError("identifier must be a string")
@@ -90,7 +106,9 @@ def _normalize_identifier(identifier: str) -> tuple[str, str, bool]:
         walk_name = norm[2:]
         if not walk_name or any(ch.isspace() for ch in walk_name):
             raise CaaInvalidInputError("wildcard identifier must include a base domain")
+        _validate_dns_labels(walk_name, field_name="identifier")
         return norm, walk_name, True
+    _validate_dns_labels(norm, field_name="identifier")
     return norm, norm, False
 
 
@@ -116,7 +134,10 @@ async def _default_caa_query(
     nameservers: tuple[str, ...],
     timeout: float,
 ) -> CaaQueryResponse:
-    qname = dns.name.from_text(domain)
+    try:
+        qname = dns.name.from_text(domain)
+    except dns.exception.DNSException as exc:
+        raise CaaInvalidInputError(f"invalid DNS name {domain!r}: {exc}") from exc
     query = dns.message.make_query(
         qname,
         dns.rdatatype.CAA,
@@ -316,10 +337,11 @@ async def check_caa_preflight(
     norm_id, walk_name, is_wildcard = _normalize_identifier(identifier)
     norm_ca = ca_domain.strip().rstrip(".").lower()
     if not norm_ca:
-        raise CaaLookupError("ca_domain must be a non-empty domain name")
+        raise CaaInvalidInputError("ca_domain must be a non-empty domain name")
+    _validate_dns_labels(norm_ca, field_name="ca_domain")
     norm_method = challenge_method.strip().lower()
     if not norm_method:
-        raise CaaLookupError("challenge_method must be non-empty")
+        raise CaaInvalidInputError("challenge_method must be non-empty")
     if (
         isinstance(timeout, bool)
         or not isinstance(timeout, (int, float))
