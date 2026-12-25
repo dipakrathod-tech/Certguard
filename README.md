@@ -1,50 +1,100 @@
-# Certguard
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg" />
+    <img alt="Certguard, self-hosted TLS certificate lifecycle management" src="docs/assets/banner-light.svg" width="100%" />
+  </picture>
+</p>
 
-Self-hosted TLS certificate lifecycle management that keeps private keys on your Linux servers, isolates DNS credentials to a delegated zone, and rolls back failed reloads automatically.
+<p align="center">
+  Self-hosted TLS certificate lifecycle management with per-server keys, delegated DNS-01 validation, and automatic reload rollback.
+</p>
 
-[![CI](https://github.com/dipakrathod-tech/Certguard/actions/workflows/ci.yml/badge.svg)](https://github.com/dipakrathod-tech/Certguard/actions/workflows/ci.yml)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Python >=3.12](https://img.shields.io/badge/python-%3E%3D3.12-blue.svg)](pyproject.toml)
+<p align="center">
+  <a href="https://github.com/dipakrathod-tech/Certguard/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/dipakrathod-tech/Certguard/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache_2.0-111111?style=flat-square&labelColor=c8f92e" /></a>
+  <a href="pyproject.toml"><img alt="Python >=3.12" src="https://img.shields.io/badge/Python-%3E%3D3.12-111111?style=flat-square&labelColor=9be7ff" /></a>
+</p>
+
+<p align="center">
+  <a href="#why-certguard">Why</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#dashboard">Dashboard</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#limits-in-v010">Limits</a> ·
+  <a href="#documentation">Docs</a> ·
+  <a href="#security">Security</a>
+</p>
 
 ## Why Certguard
 
-Managing TLS across multiple Linux servers breaks in four common ways.
+Managing TLS across multiple Linux servers breaks in four common ways:
 
 - DNS API tokens sit on every server, so one compromise exposes your production zone.
 - Silent renewal failures go unnoticed until certificates expire.
 - Broken proxy reloads drop traffic or keep serving an old certificate.
 - Control planes mark a certificate done before checking what the server actually serves.
 
-Certguard separates issuance from key custody. One controller container manages ACME orders and delegated DNS-01 records. Small agents on target servers generate keys locally and receive signed certificates over outbound mTLS. Each agent validates the proxy configuration, probes the live TLS socket, and rolls back on failure.
+Certguard separates issuance from key custody. One controller container manages ACME orders and delegated DNS-01 records. Small agents generate keys locally, receive certificates over outbound mTLS, validate the proxy configuration, probe the live TLS socket, and roll back on failure.
 
 ## Features
 
-- **Per-server private keys.** Target servers generate domain keys locally and send only CSRs to the controller.
-- **No inbound agent ports.** Agents connect outbound over mTLS WebSockets and verify the controller certificate during enrollment.
-- **Delegated DNS-01 validation.** One scoped Cloudflare token writes TXT records inside an isolated validation zone, with CAA preflight checks before ordering.
-- **ARI-aware renewals.** Polls ACME Renewal Information windows and enforces a 5-certificate per-7-day local rate-limit guard with explicit override.
-- **Atomic reloads and rollback.** Swaps immutable release directories atomically, checks the live TLS handshake, and restores the previous release if reload or verification fails.
-- **Web dashboard in one container.** Serves a five-view operator UI and SQLite-backed API from a single non-root Docker image.
+| Capability | What it does |
+| :--- | :--- |
+| Per-server private keys | Agents generate domain keys locally and send only CSRs to the controller. |
+| Outbound mTLS agents | Target servers open zero inbound ports and verify the controller certificate on enroll. |
+| Delegated DNS-01 | One scoped Cloudflare token writes TXT records inside an isolated validation zone, with CAA preflight checks. |
+| ARI-aware renewals | Polls ACME Renewal Information windows and enforces a 5-certificate per-7-day local limit with explicit override. |
+| Atomic reloads and rollback | Swaps immutable release directories, probes the live TLS handshake, and restores the prior release on failure. |
+| Single-container UI | Serves a five-view operator dashboard and SQLite-backed API from one non-root Docker image. |
+
+## Dashboard
+
+The bundled React dashboard displays live certificate status, renewals, failed deployments, connected agents, and audit events. These screenshots show seeded sample data.
+
+<p align="center">
+  <img src="docs/assets/dashboard-overview.png" alt="Certguard Overview dashboard showing KPIs, activity feed, attention queue, deployment outcomes, and agent status" width="100%" />
+</p>
+<p align="center"><sub><strong>Overview</strong> showing live certificate counts, upcoming renewals, failed deployments, and connected agents.</sub></p>
+
+<p align="center">
+  <img src="docs/assets/dashboard-certificates-drawer.png" alt="Certguard Certificates view with detail drawer showing split issuance and deployment pills, lifecycle steps, probe logs, rate-limit bucket, and audit timeline" width="100%" />
+</p>
+<p align="center"><sub><strong>Certificates</strong> detail drawer separating issuance status from deployment outcome, with all six lifecycle steps and raw rollback probe output.</sub></p>
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     operator["Operator browser"]
-    controller["Certguard controller"]
+
+    subgraph ctrl["Controller container"]
+        api["API and dashboard"]
+        acmesvc["Issuance, ARI, and DNS-01"]
+        hub["Agent hub"]
+        db["SQLite WAL and encrypted secrets"]
+        api <--> db
+        acmesvc <--> db
+        hub <--> db
+    end
+
     acme["ACME CA"]
     dns["Delegated DNS-01 zone"]
-    agent["Target server agent"]
-    proxy["Local TLS service"]
 
-    operator <-->|"HTTPS"| controller
-    controller <-->|"Orders and ARI"| acme
-    controller <-->|"TXT records"| dns
-    agent -->|"Outbound mTLS WebSocket"| controller
-    agent -->|"Validate, swap, probe, rollback"| proxy
+    subgraph srv["Target Linux server"]
+        agent["Outbound mTLS agent"]
+        proxy["Validate, swap, probe, rollback"]
+        agent --> proxy
+    end
+
+    operator <-->|"HTTPS"| api
+    acmesvc <-->|"Orders and ARI"| acme
+    acmesvc <-->|"TXT records"| dns
+    agent -->|"mTLS WebSocket"| hub
 ```
 
-For design tradeoffs and a comparison with Certbot, `acme.sh`, Certimate, Cert Warden, and CertMate, see [Certguard architecture and design choices](docs/explanation/architecture.md).
+Read [Certguard architecture and design choices](docs/explanation/architecture.md) for tradeoffs and a comparison with Certbot, `acme.sh`, Certimate, Cert Warden, and CertMate.
 
 ## Quick start
 
@@ -54,7 +104,7 @@ Build the controller image from the repository root.
 docker build -t certguard:0.1.0 .
 ```
 
-1. Follow [Deploy the Certguard controller](docs/how-to/deploy-controller.md) to create the master key, run migrations, start the container, and configure safe SQLite backups.
+1. Follow [Deploy the Certguard controller](docs/how-to/deploy-controller.md) to generate the master key, run migrations, start the container, and configure safe SQLite backups.
 2. Follow [Enroll agents and operate certificates](docs/how-to/enroll-and-operate.md) to configure Cloudflare DNS-01, enroll a target server, and issue a certificate.
 
 For local development setup and test commands, see [CONTRIBUTING.md](CONTRIBUTING.md).

@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-label="Certguard - Self-hosted TLS certificate lifecycle management">
+  <defs>
+    <pattern id="grid-dark" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#f7f5f0" stroke-opacity="0.06" stroke-width="1"/>
+    </pattern>
+    <clipPath id="card-clip-dark">
+      <rect x="19.5" y="19.5" width="1149" height="249" rx="2.5"/>
+    </clipPath>
+  </defs>
+
+  <!-- Hard offset lime shadow -->
+  <rect x="26" y="26" width="1152" height="252" rx="4" fill="#c8f92e"/>
+
+  <!-- Main dark card -->
+  <rect x="18" y="18" width="1152" height="252" rx="4" fill="#16181c" stroke="#f7f5f0" stroke-width="3"/>
+  <g clip-path="url(#card-clip-dark)">
+    <rect x="19.5" y="19.5" width="1149" height="249" fill="url(#grid-dark)"/>
+    <rect x="18" y="18" width="1152" height="10" fill="#c8f92e"/>
+    <line x1="18" y1="28" x2="1170" y2="28" stroke="#111111" stroke-width="2"/>
+  </g>
+  <rect x="18" y="18" width="1152" height="252" rx="4" fill="none" stroke="#f7f5f0" stroke-width="3"/>
+
+  <!-- Geometric shield + key emblem -->
+  <g transform="translate(68, 76)">
+    <rect x="8" y="8" width="128" height="128" rx="4" fill="#f7f5f0"/>
+    <rect x="0" y="0" width="128" height="128" rx="4" fill="#c8f92e" stroke="#111111" stroke-width="3"/>
+    <path d="M64 20 L102 35 V66 C102 89 85 104 64 111 C43 104 26 89 26 66 V35 Z" fill="#16181c" stroke="#111111" stroke-width="4" stroke-linejoin="miter"/>
+    <circle cx="64" cy="58" r="12" fill="#f7f5f0"/>
+    <path d="M58 66 H70 L72 88 H56 Z" fill="#f7f5f0"/>
+    <circle cx="64" cy="58" r="4.5" fill="#c8f92e"/>
+  </g>
+
+  <!-- Wordmark and tagline -->
+  <text x="236" y="138" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="76" font-weight="800" letter-spacing="-2.5" fill="#f7f5f0">Certguard</text>
+  <text x="239" y="182" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="500" fill="#d6d3d1">Self-hosted TLS certificate lifecycle management</text>
+
+  <!-- Signature status chips -->
+  <g transform="translate(239, 206)" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" letter-spacing="0.4">
+    <rect x="2" y="2" width="166" height="32" rx="2" fill="#f7f5f0"/>
+    <rect x="0" y="0" width="166" height="32" rx="2" fill="#c8f92e" stroke="#111111" stroke-width="2"/>
+    <rect x="12" y="12" width="8" height="8" fill="#111111"/>
+    <text x="28" y="21" fill="#111111">PER-SERVER KEYS</text>
+
+    <rect x="186" y="2" width="176" height="32" rx="2" fill="#f7f5f0"/>
+    <rect x="184" y="0" width="176" height="32" rx="2" fill="#9be7ff" stroke="#111111" stroke-width="2"/>
+    <rect x="196" y="12" width="8" height="8" fill="#111111"/>
+    <text x="212" y="21" fill="#111111">DELEGATED DNS-01</text>
+
+    <rect x="380" y="2" width="184" height="32" rx="2" fill="#f7f5f0"/>
+    <rect x="378" y="0" width="184" height="32" rx="2" fill="#ffe500" stroke="#111111" stroke-width="2"/>
+    <rect x="390" y="12" width="8" height="8" fill="#111111"/>
+    <text x="406" y="21" fill="#111111">LIVE TLS ROLLBACK</text>
+  </g>
+
+  <!-- Right-side minimal terminal badge -->
+  <g transform="translate(888, 76)">
+    <rect x="6" y="6" width="234" height="128" rx="4" fill="#c8f92e"/>
+    <rect x="0" y="0" width="234" height="128" rx="4" fill="#0d1117" stroke="#f7f5f0" stroke-width="2"/>
+    <circle cx="18" cy="18" r="4" fill="#ff6b6b"/>
+    <circle cx="34" cy="18" r="4" fill="#ffe500"/>
+    <circle cx="50" cy="18" r="4" fill="#c8f92e"/>
+    <line x1="0" y1="34" x2="234" y2="34" stroke="#30363d" stroke-width="1"/>
+    <text x="16" y="59" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#a8a29e">issuance</text>
+    <text x="116" y="59" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#c8f92e">issued</text>
+    <text x="16" y="83" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#a8a29e">tls_probe</text>
+    <text x="116" y="83" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#9be7ff">verified</text>
+    <text x="16" y="107" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#a8a29e">inbound</text>
+    <text x="116" y="107" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#ffe500">0 ports</text>
+  </g>
+</svg>

@@ -27,6 +27,12 @@ _FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$")
 _INLINE_CODE_RE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 _LINK_RE = re.compile(r"(!?)\[[^\]]*\]\(([^)]+)\)")
+_HTML_IMG_SRC_RE = re.compile(r"<img\b[^>]*\bsrc=[\"']([^\"']+)[\"']", re.IGNORECASE)
+_HTML_SOURCE_SRCSET_RE = re.compile(
+    r"<source\b[^>]*\bsrcset=[\"']([^\"']+)[\"']",
+    re.IGNORECASE,
+)
+_HTML_A_HREF_RE = re.compile(r"<a\b[^>]*\bhref=[\"']([^\"']+)[\"']", re.IGNORECASE)
 _MD_LINK_TEXT_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _WORKFLOW_BADGE_RE = re.compile(
     r"^https://github\.com/dipakrathod-tech/Certguard/actions/workflows/"
@@ -109,7 +115,21 @@ def _extract_target(raw_target: str) -> str:
 
 def _is_external(target: str) -> bool:
     lower = target.lower()
-    return lower.startswith(("http://", "https://", "mailto:", "tel:"))
+    return lower.startswith(("http://", "https://", "mailto:", "tel:", "data:"))
+
+
+def _iter_html_asset_targets(line: str) -> list[str]:
+    targets: list[str] = []
+    for match in _HTML_IMG_SRC_RE.finditer(line):
+        targets.append(match.group(1).strip())
+    for match in _HTML_SOURCE_SRCSET_RE.finditer(line):
+        for candidate in match.group(1).split(","):
+            parts = candidate.strip().split(None, 1)
+            if parts:
+                targets.append(parts[0])
+    for match in _HTML_A_HREF_RE.finditer(line):
+        targets.append(match.group(1).strip())
+    return targets
 
 
 def _check_badge(
@@ -207,6 +227,21 @@ def check_docs(root: Path) -> tuple[int, list[str]]:
                     rel_doc,
                     lineno,
                     target,
+                    anchor_cache,
+                    violations,
+                )
+            for html_target in _iter_html_asset_targets(line):
+                if is_readme and _is_external(html_target):
+                    _check_badge(root, rel_doc, lineno, html_target, violations)
+                    continue
+                if _is_external(html_target):
+                    continue
+                _check_relative_link(
+                    root,
+                    doc,
+                    rel_doc,
+                    lineno,
+                    html_target,
                     anchor_cache,
                     violations,
                 )
