@@ -320,7 +320,7 @@ async def run_caa_check(payload: CaaCheckRequest, request: Request) -> CaaCheckR
     try:
         result = await check_caa_preflight(
             payload.identifier,
-            ca_domain=payload.ca_domain or config.ca_domain,
+            ca_domain=config.ca_domain if payload.ca_domain is None else payload.ca_domain,
             challenge_method="dns-01",
             expected_account_uri=payload.expected_account_uri,
             resolver=resolver,
