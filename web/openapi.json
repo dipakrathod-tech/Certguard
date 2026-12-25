@@ -1071,6 +1071,54 @@
         "title": "CertificateSummaryDto",
         "type": "object"
       },
+      "CertificateWithPolicyCreateRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "adapter": {
+            "default": "nginx",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Adapter",
+            "type": "string"
+          },
+          "agent_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "listen_address": {
+            "default": "127.0.0.1",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Listen Address",
+            "type": "string"
+          },
+          "listen_port": {
+            "default": 443,
+            "maximum": 65535.0,
+            "minimum": 1.0,
+            "title": "Listen Port",
+            "type": "integer"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/PolicyCreateRequest"
+          },
+          "sni_hostname": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Sni Hostname",
+            "type": "string"
+          }
+        },
+        "required": [
+          "policy",
+          "agent_id",
+          "sni_hostname"
+        ],
+        "title": "CertificateWithPolicyCreateRequest",
+        "type": "object"
+      },
       "ChallengeSummaryDto": {
         "properties": {
           "challenge_type": {
@@ -1710,15 +1758,28 @@
             "type": "string"
           },
           "caa_check_enabled": {
-            "default": true,
-            "title": "Caa Check Enabled",
-            "type": "boolean"
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Caa Check Enabled"
           },
           "delegated_cname_target": {
-            "maxLength": 255,
-            "minLength": 1,
-            "title": "Delegated Cname Target",
-            "type": "string"
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delegated Cname Target"
           },
           "identifiers": {
             "items": {
@@ -1745,8 +1806,7 @@
         },
         "required": [
           "identifiers",
-          "ca_environment",
-          "delegated_cname_target"
+          "ca_environment"
         ],
         "title": "PolicyCreateRequest",
         "type": "object"
@@ -3032,6 +3092,44 @@
           }
         },
         "summary": "Create Certificate Instance"
+      }
+    },
+    "/api/certificates/with-policy": {
+      "post": {
+        "operationId": "create_certificate_with_policy_api_certificates_with_policy_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CertificateWithPolicyCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CertificateDetailDto"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Certificate With Policy"
       }
     },
     "/api/certificates/{instance_id}": {

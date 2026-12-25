@@ -6,6 +6,7 @@ import type {
   CaaCheckResponse,
   CertificateDetailDto,
   CertificateListResponse,
+  CertificateWithPolicyCreateRequest,
   InstanceCreateRequest,
   JoinTokenCreatedResponse,
   JoinTokenStatusDto,
@@ -84,6 +85,12 @@ export const api = {
 
   createCertificateInstance: (payload: InstanceCreateRequest) =>
     requestJson<CertificateDetailDto>("/api/certificates", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  createCertificateWithPolicy: (payload: CertificateWithPolicyCreateRequest) =>
+    requestJson<CertificateDetailDto>("/api/certificates/with-policy", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
