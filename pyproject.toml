@@ -3,6 +3,8 @@ name = "certguard"
 version = "0.1.0"
 description = "Self-hosted TLS certificate lifecycle manager with per-server keys, delegated DNS-01 validation, and live TLS verification."
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 authors = [
     { name = "Dipak Rathod", email = "dipakrathod.tech@gmail.com" }
 ]
@@ -19,6 +21,12 @@ dependencies = [
     "uvicorn>=0.34",
     "websockets>=14.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/dipakrathod-tech/Certguard"
+Repository = "https://github.com/dipakrathod-tech/Certguard"
+Issues = "https://github.com/dipakrathod-tech/Certguard/issues"
+Changelog = "https://github.com/dipakrathod-tech/Certguard/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 dev = [

@@ -1,73 +1,141 @@
-# Certguard
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg" />
+    <img alt="Certguard, self-hosted TLS certificate lifecycle management" src="docs/assets/banner-light.svg" width="100%" />
+  </picture>
+</p>
 
-Certguard is a self-hosted certificate lifecycle management platform for public WebPKI TLS certificates. One Docker container runs the controller, and lightweight agents run on target Linux servers. Domain private keys stay on each target server, target servers open no inbound ports, and each reload ends with a live TLS handshake check and rollback on failure.
+<p align="center">
+  Self-hosted TLS certificate lifecycle management with per-server keys, delegated DNS-01 validation, and automatic reload rollback.
+</p>
 
-## Current status
+<p align="center">
+  <a href="https://github.com/dipakrathod-tech/Certguard/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/dipakrathod-tech/Certguard/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache_2.0-111111?style=flat-square&labelColor=c8f92e" /></a>
+  <a href="pyproject.toml"><img alt="Python >=3.12" src="https://img.shields.io/badge/Python-%3E%3D3.12-111111?style=flat-square&labelColor=9be7ff" /></a>
+</p>
 
-Phase 1 core modules, agent runtime, dashboard API, React dashboard (`web/`), four-stage `Dockerfile`, and operator guides are implemented on `feat/phase1-web`. Built-in operator authentication and automatic `Rfc8555Client` / `AriClient` wiring in `certguard controller` are not yet included; see [Deploy the Certguard controller](docs/how-to/deploy-controller.md).
+<p align="center">
+  <a href="#why-certguard">Why</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#dashboard">Dashboard</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#limits-in-v010">Limits</a> ·
+  <a href="#documentation">Docs</a> ·
+  <a href="#security">Security</a>
+</p>
 
-| Area | Status | Location |
-| :--- | :--- | :--- |
-| Protocol contracts and JSON Schema export | Implemented | `src/certguard/protocol/` |
-| ORM models, SQLite WAL `Store`, and Alembic migrations (`0001` through `0005`) | Implemented | `src/certguard/controller/db/` |
-| `SecretBox` AEAD encryption and `AgentCA` mTLS helpers | Implemented | `src/certguard/controller/crypto.py` |
-| `ACMEProvider`, `Rfc8555Client`, `AriClient`, and `RateLimitGate` | Implemented | `src/certguard/controller/acme/` |
-| `ChallengeSolver`, `CloudflareDnsSolver`, and CAA preflight | Implemented | `src/certguard/controller/dns/` |
-| `IssuanceLoop` and `AriLoop` | Implemented | `src/certguard/controller/loops/` |
-| Pure projections and webhook notifier | Implemented | `src/certguard/controller/projections.py`, `src/certguard/controller/notify.py` |
-| Agent runtime, `AgentHub`, mTLS API, and Pebble E2E tests | Implemented | `src/certguard/agent/`, `src/certguard/controller/agents/`, `src/certguard/controller/api/agents.py` |
-| Dashboard API, provider settings API, and SPA `dist/` serving | Implemented | `src/certguard/controller/api/dashboard.py`, `src/certguard/controller/api/providers.py`, `src/certguard/controller/app.py` |
-| Five-view React dashboard (Restrained Technical Neobrutalism, Quiet routine audit rows) | Implemented | `web/` |
-| OpenAPI and TypeScript DTO generators | Implemented | `scripts/export_openapi.py`, `scripts/gen_ts_types.py` |
-| Four-stage container image (`uv`, `web-builder`, `builder`, `runtime`) | Implemented | `Dockerfile`, `.dockerignore` |
-| Operator deployment and enrollment guides | Implemented | `docs/how-to/` |
+## Why Certguard
 
-Check the current layout with `find src docs -maxdepth 3`.
+Managing TLS across multiple Linux servers breaks in four common ways:
 
-## Architecture highlights
+- DNS API tokens sit on every server, so one compromise exposes your production zone.
+- Silent renewal failures go unnoticed until certificates expire.
+- Broken proxy reloads drop traffic or keep serving an old certificate.
+- Control planes mark a certificate done before checking what the server actually serves.
 
-- **One container and SQLite first.** The MVP runs FastAPI and background `asyncio` loops in one container with SQLite in WAL mode at `sqlite+aiosqlite:////data/app.db`, with SQLAlchemy 2.0 and Alembic supporting a move to PostgreSQL through `DATABASE_URL`.
-- **Level-based desired-state sync.** The controller computes `DesiredAgentState` snapshots from durable database rows without an outbox table, and agents reject duplicate or stale commands using the monotonic `deployment_epoch` counter.
-- **Per-server keys and outbound mTLS.** Agents generate domain keys locally, enroll once with a single-use `AgentJoinToken`, and connect outbound over mTLS WebSockets with controller certificate verification.
-- **CNAME-delegated DNS-01 and ARI.** DNS write access uses a scoped Cloudflare token for an isolated delegated zone, `IssuanceLoop` checks RFC 8659 and RFC 8657 CAA records, and `AriLoop` polls RFC 9773 `renewalInfo` windows within a 5-certificate per-7-day local `RateLimitGate`.
-- **Atomic reloads and rollback.** Agents stage keys in `pending/gen-<generation>/`, swap the `current` symlink atomically after config validation, probe the live TLS socket, and roll back to `previous_revision` if reload or verification fails.
+Certguard separates issuance from key custody. One controller container manages ACME orders and delegated DNS-01 records. Small agents generate keys locally, receive certificates over outbound mTLS, validate the proxy configuration, probe the live TLS socket, and roll back on failure.
 
-## Requirements
+## Features
 
-- Python 3.12 or newer (`.python-version` pins `3.13`)
-- [`uv`](https://docs.astral.sh/uv/) for dependency management and builds
+| Capability | What it does |
+| :--- | :--- |
+| Per-server private keys | Agents generate domain keys locally and send only CSRs to the controller. |
+| Outbound mTLS agents | Target servers open zero inbound ports and verify the controller certificate on enroll. |
+| Delegated DNS-01 | One scoped Cloudflare token writes TXT records inside an isolated validation zone, with CAA preflight checks. |
+| ARI-aware renewals | Polls ACME Renewal Information windows and enforces a 5-certificate per-7-day local limit with explicit override. |
+| Atomic reloads and rollback | Swaps immutable release directories, probes the live TLS handshake, and restores the prior release on failure. |
+| Single-container UI | Serves a five-view operator dashboard and SQLite-backed API from one non-root Docker image. |
 
-## Local development
+## Dashboard
 
-Install dependencies, run the CLI stub, and run checks from the repository root.
+The bundled React dashboard displays live certificate status, renewals, failed deployments, connected agents, and audit events. These screenshots show seeded sample data.
 
-```sh
-uv sync
-.venv/bin/ruff check src tests scripts
-.venv/bin/mypy src tests scripts
-.venv/bin/pytest
-.venv/bin/python scripts/export_openapi.py --check
-.venv/bin/python scripts/gen_ts_types.py --check
-pnpm --dir web install --frozen-lockfile
-pnpm --dir web build
+<p align="center">
+  <img src="docs/assets/dashboard-overview.png" alt="Certguard Overview dashboard showing KPIs, activity feed, attention queue, deployment outcomes, and agent status" width="100%" />
+</p>
+<p align="center"><sub><strong>Overview</strong> showing live certificate counts, upcoming renewals, failed deployments, and connected agents.</sub></p>
+
+<p align="center">
+  <img src="docs/assets/dashboard-certificates-drawer.png" alt="Certguard Certificates view with detail drawer showing split issuance and deployment pills, lifecycle steps, probe logs, rate-limit bucket, and audit timeline" width="100%" />
+</p>
+<p align="center"><sub><strong>Certificates</strong> detail drawer separating issuance status from deployment outcome, with all six lifecycle steps and raw rollback probe output.</sub></p>
+
+## Architecture
+
+```mermaid
+flowchart LR
+    operator["Operator browser"]
+
+    subgraph ctrl["Controller container"]
+        api["API and dashboard"]
+        acmesvc["Issuance, ARI, and DNS-01"]
+        hub["Agent hub"]
+        db["SQLite WAL and encrypted secrets"]
+        api <--> db
+        acmesvc <--> db
+        hub <--> db
+    end
+
+    acme["ACME CA"]
+    dns["Delegated DNS-01 zone"]
+
+    subgraph srv["Target Linux server"]
+        agent["Outbound mTLS agent"]
+        proxy["Validate, swap, probe, rollback"]
+        agent --> proxy
+    end
+
+    operator <-->|"HTTPS"| api
+    acmesvc <-->|"Orders and ARI"| acme
+    acmesvc <-->|"TXT records"| dns
+    agent -->|"mTLS WebSocket"| hub
 ```
 
-Run packaged Alembic migrations against a SQLite database with `DATABASE_URL`. Back up an active WAL database with `VACUUM INTO` or the SQLite online backup API rather than `cp`.
+Read [Certguard architecture and design choices](docs/explanation/architecture.md) for tradeoffs and a comparison with Certbot, `acme.sh`, Certimate, Cert Warden, and CertMate.
+
+## Quick start
+
+Build the controller image from the repository root.
 
 ```sh
-DATABASE_URL=sqlite+aiosqlite:///./app.db .venv/bin/alembic upgrade head
+docker build -t certguard:0.1.0 .
 ```
 
-## Delivery roadmap
+1. Follow [Deploy the Certguard controller](docs/how-to/deploy-controller.md) to generate the master key, run migrations, start the container, and configure safe SQLite backups.
+2. Follow [Enroll agents and operate certificates](docs/how-to/enroll-and-operate.md) to configure Cloudflare DNS-01, enroll a target server, and issue a certificate.
 
-1. `feat/phase1-scaffold` sets the Python floor, schema, crypto helpers, protocol contracts, and Dockerfile. Done.
-2. `feat/phase1-acme-dns` adds `Rfc8555Client`, `AriClient`, `RateLimitGate`, CAA preflight, `CloudflareDnsSolver`, `IssuanceLoop`, and `AriLoop`. Done.
-3. `feat/phase1-agent` adds `certguard.agent`, `AgentHub`, `sync.py`, and Pebble end-to-end tests. Done.
-4. `feat/phase1-web` adds the dashboard API, SPA `dist/` serving, five React views, four-stage `Dockerfile`, and operator guides. In review for `v0.1.0`.
+For local development setup and test commands, see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Limits in `v0.1.0`
+
+Phase 1 is merged on `main`, and `v0.1.0` is not tagged yet.
+
+- No built-in dashboard authentication. Bind the controller to `127.0.0.1` or place it behind an authenticated reverse proxy.
+- The `certguard controller` CLI does not instantiate live ACME or ARI clients automatically yet. Wire them into the app before unattended production renewals.
+- SQLite is the default database. PostgreSQL support is planned through `DATABASE_URL` but not yet tested.
+- Ships with Cloudflare DNS-01, a Python agent, and an nginx adapter. Additional providers, adapters, multi-user RBAC, account key rollover, and a static Go agent are planned after `v0.1.0`.
 
 ## Documentation
 
-- [Deploy the Certguard controller](docs/how-to/deploy-controller.md) covers single-container Docker deployment, TLS setup, `SecretBox` key backup, and `VACUUM INTO` backups.
-- [Enroll agents and operate certificates](docs/how-to/enroll-and-operate.md) covers Cloudflare DNS-01 setup, `--token-stdin` enrollment, CAA checks, rollbacks, and `v0.1.0` tagging.
-- [Certguard architecture and design choices](docs/explanation/architecture.md) explains the design tradeoffs and neighboring systems.
-- [Certguard technical specification](docs/reference/specification.md) defines schemas, module boundaries, protocol messages, security rules, and locked MVP decisions.
+| Guide | What it covers |
+| :--- | :--- |
+| [Deploy the Certguard controller](docs/how-to/deploy-controller.md) | Container deployment, environment variables, and backups |
+| [Enroll agents and operate certificates](docs/how-to/enroll-and-operate.md) | DNS-01 setup, agent enrollment, recovery, and release checks |
+| [Certguard architecture and design choices](docs/explanation/architecture.md) | Design rationale and tool comparison |
+| [Certguard technical specification](docs/reference/specification.md) | Data model, protocol contract, security rules, and roadmap |
+| [Changelog](CHANGELOG.md) | Release notes for `v0.1.0` |
+
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Participation follows [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+
+## Security
+
+Do not report vulnerabilities in public issues. Read [SECURITY.md](SECURITY.md) and use [GitHub Private Vulnerability Reporting](https://github.com/dipakrathod-tech/Certguard/security/advisories/new).
+
+## License
+
+Certguard is licensed under the Apache License 2.0. See [LICENSE](LICENSE).

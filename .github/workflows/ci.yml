@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version-file: .python-version
+
+      - name: Install locked Python dependencies
+        run: uv sync --locked
+
+      - name: Run Ruff lint
+        run: uv run --no-sync ruff check src tests scripts
+
+      - name: Run mypy type check
+        run: uv run --no-sync mypy src tests scripts
+
+      - name: Check OpenAPI schema drift
+        run: uv run --no-sync python scripts/export_openapi.py --check
+
+      - name: Check TypeScript DTO drift
+        run: uv run --no-sync python scripts/gen_ts_types.py --check
+
+      - name: Check documentation links and placeholders
+        run: uv run --no-sync python scripts/check_docs.py
+
+      - name: Run unit and integration tests
+        run: uv run --no-sync pytest -m "not pebble"
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "12.30.1"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install frozen web dependencies
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: Run TypeScript type check
+        run: pnpm --dir web run typecheck
+
+      - name: Build web dashboard
+        run: pnpm --dir web run build
