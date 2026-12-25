@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+import tomllib
 import zipfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+PYPROJECT_TOML = REPO_ROOT / "pyproject.toml"
 DOCKERFILE = REPO_ROOT / "Dockerfile"
 DOCKERIGNORE = REPO_ROOT / ".dockerignore"
 ALEMBIC_INI = REPO_ROOT / "alembic.ini"
@@ -93,6 +96,53 @@ def _dockerignore_entries() -> set[str]:
     }
 
 
+def _required_project_metadata_files() -> set[str]:
+    data = tomllib.loads(PYPROJECT_TOML.read_text(encoding="utf-8"))
+    project = data["project"]
+    required: set[str] = set()
+
+    readme = project.get("readme")
+    if isinstance(readme, str):
+        required.add(Path(readme).as_posix())
+    elif isinstance(readme, dict) and isinstance(readme.get("file"), str):
+        required.add(Path(readme["file"]).as_posix())
+
+    for pattern in project.get("license-files", []):
+        matches = [path for path in REPO_ROOT.glob(pattern) if path.is_file()]
+        assert matches, f"project.license-files glob matched no files: {pattern!r}"
+        required.update(path.relative_to(REPO_ROOT).as_posix() for path in matches)
+
+    return required
+
+
+def _copied_to_dir_before(
+    stage_ops: list[tuple[str, str]],
+    *,
+    target_dir: str,
+    before_op: tuple[str, str],
+) -> set[str]:
+    copied: set[str] = set()
+    workdir = "/"
+    limit = stage_ops.index(before_op)
+    for kw, val in stage_ops[:limit]:
+        if kw == "WORKDIR":
+            workdir = val if val.startswith("/") else posixpath.normpath(posixpath.join(workdir, val))
+            continue
+        if kw != "COPY":
+            continue
+        raw_tokens = val.split()
+        if any(token.startswith("--from=") for token in raw_tokens):
+            continue
+        tokens = [token for token in raw_tokens if not token.startswith("--")]
+        if len(tokens) < 2:
+            continue
+        dest = tokens[-1]
+        resolved_dest = dest if dest.startswith("/") else posixpath.normpath(posixpath.join(workdir, dest))
+        if resolved_dest == target_dir:
+            copied.update(Path(src).as_posix() for src in tokens[:-1])
+    return copied
+
+
 def test_dockerfile_defines_hardened_multistage_build() -> None:
     instructions = _parse_dockerfile_instructions(DOCKERFILE.read_text(encoding="utf-8"))
     preamble, stages = _split_stages(instructions)
@@ -155,6 +205,23 @@ def test_dockerfile_defines_hardened_multistage_build() -> None:
     assert ("ENTRYPOINT", '["certguard"]') in runtime_ops
 
 
+def test_dockerfile_builder_copies_pyproject_metadata_files() -> None:
+    instructions = _parse_dockerfile_instructions(DOCKERFILE.read_text(encoding="utf-8"))
+    _, stages = _split_stages(instructions)
+    _, builder_ops = stages["builder"]
+
+    copied_files = _copied_to_dir_before(
+        builder_ops,
+        target_dir="/app",
+        before_op=("RUN", "uv sync --locked --no-dev --no-editable"),
+    )
+    required_metadata = _required_project_metadata_files()
+    missing = required_metadata - copied_files
+    assert missing == set(), (
+        f"Missing pyproject metadata files copied into /app before project sync: {sorted(missing)}"
+    )
+
+
 def test_dockerignore_excludes_secrets_dev_files_and_keeps_build_inputs() -> None:
     entries = _dockerignore_entries()
     required = {
@@ -185,7 +252,13 @@ def test_dockerignore_excludes_secrets_dev_files_and_keeps_build_inputs() -> Non
     missing = required - entries
     assert missing == set(), f"Missing .dockerignore exclusions: {sorted(missing)}"
 
-    build_inputs = {"pyproject.toml", "uv.lock", "README.md", ".python-version", "src", "alembic.ini"}
+    build_inputs = {
+        "pyproject.toml",
+        "uv.lock",
+        ".python-version",
+        "src",
+        "alembic.ini",
+    } | _required_project_metadata_files()
     assert entries.isdisjoint(build_inputs)
 
 
