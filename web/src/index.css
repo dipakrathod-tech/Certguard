@@ -1,0 +1,144 @@
+@import "@fontsource/inter/latin-400.css";
+@import "@fontsource/inter/latin-500.css";
+@import "@fontsource/inter/latin-600.css";
+@import "@fontsource/inter/latin-700.css";
+@import "@fontsource/jetbrains-mono/latin-400.css";
+@import "@fontsource/jetbrains-mono/latin-500.css";
+@import "@fontsource/jetbrains-mono/latin-600.css";
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* Locked style: Restrained Technical Neobrutalism */
+:root,
+[data-theme="neobrutalism"] {
+  color-scheme: light;
+  --background: #f7f5f0;
+  --surface-rail: #ffffff;
+  --surface: #ffffff;
+  --surface-subtle: #efece4;
+  --surface-elevated: #ffffff;
+  --surface-hover: #f0ede5;
+  --surface-selected: #fff6a6;
+  --terminal-bg: #111111;
+  --terminal-fg: #f7f5f0;
+  --terminal-muted: #a8a29e;
+  --terminal-border: #111111;
+  --terminal-error: #ff6b6b;
+  --terminal-warn: #ffe500;
+  --terminal-ok: #c8f92e;
+
+  --foreground: #111111;
+  --muted-foreground: #44403c;
+  --subtle-foreground: #57534e;
+
+  --primary: #111111;
+  --primary-foreground: #f7f5f0;
+  --accent-indicator: #c8f92e;
+  --accent-indicator-fg: #111111;
+  --ring: #111111;
+
+  --border: #111111;
+  --border-inner: rgba(17, 17, 17, 0.14);
+  --control-border: #111111;
+  --border-width-panel: 2px;
+  --border-width-control: 2px;
+
+  --radius-panel: 2px;
+  --radius-control: 2px;
+  --radius-pill: 2px;
+
+  /* Hard 3px offset shadow strictly on buttons and drawer */
+  --shadow-button: 3px 3px 0px #111111;
+  --shadow-drawer: -3px 0px 0px #111111;
+  --press-offset: 2px;
+  --overlay: rgba(17, 17, 17, 0.24);
+
+  --status-neutral-bg: #f7f5f0;
+  --status-neutral-fg: #111111;
+  --status-neutral-border: #111111;
+  --status-neutral-dot: #111111;
+
+  --status-ok-bg: #c8f92e;
+  --status-ok-fg: #111111;
+  --status-ok-border: #111111;
+  --status-ok-dot: #111111;
+
+  --status-info-bg: #9be7ff;
+  --status-info-fg: #111111;
+  --status-info-border: #111111;
+  --status-info-dot: #111111;
+
+  --status-warn-bg: #ffe500;
+  --status-warn-fg: #111111;
+  --status-warn-border: #111111;
+  --status-warn-dot: #111111;
+
+  --status-error-bg: #ff3b30;
+  --status-error-fg: #ffffff;
+  --status-error-border: #111111;
+  --status-error-dot: #ffffff;
+  --status-error-solid: #ff3b30;
+  --status-error-solid-fg: #ffffff;
+
+  --status-stale-bg: #e4dfd3;
+  --status-stale-fg: #111111;
+  --status-stale-border: #111111;
+  --status-stale-dot: #111111;
+
+  --signal-ok: #b8f200;
+  --signal-info: #6dd5ff;
+  --signal-warn: #ffd600;
+  --signal-error: #ff3b30;
+  --signal-stale: #c7c1b4;
+  --signal-border: #111111;
+
+  --step-active-bg: #9be7ff;
+  --badge-uppercase: none;
+  --badge-tracking: 0.01em;
+  --badge-weight: 600;
+  --badge-font: var(--font-mono);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+  }
+
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.status-badge {
+  font-family: var(--badge-font);
+  font-weight: var(--badge-weight);
+  letter-spacing: var(--badge-tracking);
+  text-transform: var(--badge-uppercase);
+  border-width: 1px;
+}
+
+.theme-drawer {
+  box-shadow: var(--shadow-drawer);
+}
+
+.sidebar-active-item {
+  background-color: var(--accent-indicator);
+  color: var(--accent-indicator-fg);
+  border: 2px solid #111111;
+  font-weight: 600;
+}
