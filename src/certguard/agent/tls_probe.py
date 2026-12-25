@@ -45,15 +45,27 @@ def map_probe_connect_host(listen_address: str) -> str:
         host = host[1:-1]
     if not host or any(ch.isspace() for ch in host):
         raise ValueError("listen_address must be a non-empty host or IP address")
-    if host == "0.0.0.0":
-        return "127.0.0.1"
-    if host == "::":
-        return "::1"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    if ip.is_unspecified:
+        return "127.0.0.1" if ip.version == 4 else "::1"
     return host
 
 
 def _normalize_hostname(value: str) -> str:
-    cleaned = value.strip().rstrip(".").lower()
+    cleaned = value.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        inner = cleaned[1:-1]
+        try:
+            ip = ipaddress.ip_address(inner)
+        except ValueError:
+            pass
+        else:
+            if ip.version == 6:
+                cleaned = inner
+    cleaned = cleaned.rstrip(".").lower()
     if not cleaned or any(ch.isspace() for ch in cleaned):
         raise ValueError(f"invalid hostname or identifier: {value!r}")
     return cleaned

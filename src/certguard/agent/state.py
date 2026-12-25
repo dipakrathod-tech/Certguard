@@ -52,15 +52,19 @@ class AgentInstanceState:
     previous_revision: str | None = None
     last_attempted_epoch: int = 0
     in_progress_epoch: int | None = None
+    pending_report: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "instance_id": self.instance_id,
             "active_revision": self.active_revision,
             "previous_revision": self.previous_revision,
             "last_attempted_epoch": self.last_attempted_epoch,
             "in_progress_epoch": self.in_progress_epoch,
         }
+        if self.pending_report is not None:
+            payload["pending_report"] = self.pending_report
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], expected_instance_id: str) -> AgentInstanceState:
@@ -74,6 +78,7 @@ class AgentInstanceState:
         previous = data.get("previous_revision")
         last_epoch = data.get("last_attempted_epoch", 0)
         in_progress = data.get("in_progress_epoch")
+        pending_report = data.get("pending_report")
         if active is not None:
             active = _validate_segment(str(active), "active_revision")
         if previous is not None:
@@ -84,12 +89,19 @@ class AgentInstanceState:
             isinstance(in_progress, bool) or not isinstance(in_progress, int) or in_progress < 1
         ):
             raise ValueError("in_progress_epoch must be a positive integer or null")
+        validated_pending: dict[str, Any] | None = None
+        if pending_report is not None:
+            if not isinstance(pending_report, dict):
+                raise ValueError("pending_report must be a JSON object or null")
+            parsed_report = DeploymentReported.model_validate(pending_report)
+            validated_pending = parsed_report.model_dump(mode="json")
         return cls(
             instance_id=instance_id,
             active_revision=active,
             previous_revision=previous,
             last_attempted_epoch=last_epoch,
             in_progress_epoch=in_progress,
+            pending_report=validated_pending,
         )
 
 
@@ -252,8 +264,16 @@ def _verify_leaf_matches_key_and_names(
     fullchain_pem: str,
     private_key: _PrivateKey,
     required_identifiers: Sequence[str],
+    *,
+    now: datetime | None = None,
 ) -> tuple[str, datetime]:
     cert = x509.load_pem_x509_certificate(fullchain_pem.encode("utf-8"))
+    current = (now if now is not None else datetime.now(UTC)).astimezone(UTC)
+    if not (cert.not_valid_before_utc <= current < cert.not_valid_after_utc):
+        raise ValueError(
+            "leaf certificate is outside its validity window "
+            f"({cert.not_valid_before_utc.isoformat()} to {cert.not_valid_after_utc.isoformat()})"
+        )
     cert_spki = cert.public_key().public_bytes(
         serialization.Encoding.DER,
         serialization.PublicFormat.SubjectPublicKeyInfo,
@@ -334,10 +354,50 @@ class InstanceStore:
             state_file = entry / "state.json"
             if not state_file.is_file():
                 continue
-            state = self.load_state(entry.name)
+            try:
+                state = self.load_state(entry.name)
+            except (OSError, ValueError, TypeError):
+                continue
             if state.in_progress_epoch is not None:
                 found.append(state.instance_id)
         return tuple(found)
+
+    def list_pending_reports(self) -> tuple[DeploymentReported, ...]:
+        """Return durable unsent DeploymentReported entries persisted in state.json."""
+        if not self._root_dir.exists():
+            return ()
+        reports: list[DeploymentReported] = []
+        for entry in sorted(self._root_dir.iterdir()):
+            if not entry.is_dir() or not (entry / "state.json").is_file():
+                continue
+            try:
+                state = self.load_state(entry.name)
+            except (OSError, ValueError, TypeError):
+                continue
+            if state.pending_report is None:
+                continue
+            reports.append(DeploymentReported.model_validate(state.pending_report))
+        return tuple(reports)
+
+    def clear_pending_report(self, instance_id: str, deployment_epoch: int) -> bool:
+        """Clear pending_report only when its deployment_epoch matches."""
+        safe_id = _validate_segment(instance_id, "instance_id")
+        state = self.load_state(safe_id)
+        if state.pending_report is None:
+            return False
+        if state.pending_report.get("deployment_epoch") != deployment_epoch:
+            return False
+        self.save_state(
+            AgentInstanceState(
+                instance_id=state.instance_id,
+                active_revision=state.active_revision,
+                previous_revision=state.previous_revision,
+                last_attempted_epoch=state.last_attempted_epoch,
+                in_progress_epoch=state.in_progress_epoch,
+                pending_report=None,
+            )
+        )
+        return True
 
     def _load_release_metadata(self, instance_id: str, revision: str) -> ReleaseMetadata:
         meta_path = self._release_dir(instance_id, revision) / "metadata.json"
@@ -345,6 +405,23 @@ class InstanceStore:
         if not isinstance(raw, dict):
             raise TypeError("metadata.json must contain a JSON object")
         return ReleaseMetadata.from_dict(raw)
+
+    def get_recovery_adapter(self, instance_id: str) -> str | None:
+        """Return the adapter recorded for the candidate or active release, if readable."""
+        safe_id = _validate_segment(instance_id, "instance_id")
+        state = self.load_state(safe_id)
+        candidates = (
+            _read_current_revision(self._current_link(safe_id)),
+            state.active_revision,
+        )
+        for rev in candidates:
+            if rev is None:
+                continue
+            try:
+                return self._load_release_metadata(safe_id, rev).adapter
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+        return None
 
     def _cleanup_pending(self, instance_id: str, up_to_generation: int) -> None:
         pending_root = self.instance_dir(instance_id) / "pending"
@@ -465,16 +542,7 @@ class InstanceStore:
             if state.active_revision != meta.revision
             else state.previous_revision
         )
-        next_state = AgentInstanceState(
-            instance_id=state.instance_id,
-            active_revision=meta.revision,
-            previous_revision=new_previous,
-            last_attempted_epoch=epoch,
-            in_progress_epoch=None,
-        )
-        self.save_state(next_state)
-        self._cleanup_pending(state.instance_id, meta.generation)
-        return DeploymentReported(
+        report = DeploymentReported(
             instance_id=state.instance_id,
             generation=meta.generation,
             deployment_epoch=epoch,
@@ -484,6 +552,17 @@ class InstanceStore:
             cert_not_after=meta.not_after,
             logs=logs,
         )
+        next_state = AgentInstanceState(
+            instance_id=state.instance_id,
+            active_revision=meta.revision,
+            previous_revision=new_previous,
+            last_attempted_epoch=epoch,
+            in_progress_epoch=None,
+            pending_report=report.model_dump(mode="json"),
+        )
+        self.save_state(next_state)
+        self._cleanup_pending(state.instance_id, meta.generation)
+        return report
 
     async def _rollback_to_previous(
         self,
@@ -531,15 +610,7 @@ class InstanceStore:
             except (OSError, ValueError, TypeError, KeyError, TlsProbeError) as exc:
                 logs.append(f"rollback probe failed: {exc}")
 
-        next_state = AgentInstanceState(
-            instance_id=state.instance_id,
-            active_revision=state.active_revision,
-            previous_revision=state.previous_revision,
-            last_attempted_epoch=epoch,
-            in_progress_epoch=None,
-        )
-        self.save_state(next_state)
-        return DeploymentReported(
+        report = DeploymentReported(
             instance_id=state.instance_id,
             generation=generation,
             deployment_epoch=epoch,
@@ -549,6 +620,16 @@ class InstanceStore:
             cert_not_after=observed_not_after,
             logs="\n".join(logs),
         )
+        next_state = AgentInstanceState(
+            instance_id=state.instance_id,
+            active_revision=state.active_revision,
+            previous_revision=state.previous_revision,
+            last_attempted_epoch=epoch,
+            in_progress_epoch=None,
+            pending_report=report.model_dump(mode="json"),
+        )
+        self.save_state(next_state)
+        return report
 
     async def apply_deploy(
         self,
@@ -584,16 +665,7 @@ class InstanceStore:
                 required_identifiers,
             )
         except (OSError, ValueError, TypeError, UnsupportedAlgorithm) as exc:
-            self.save_state(
-                AgentInstanceState(
-                    instance_id=safe_id,
-                    active_revision=state.active_revision,
-                    previous_revision=state.previous_revision,
-                    last_attempted_epoch=directive.deployment_epoch,
-                    in_progress_epoch=None,
-                )
-            )
-            return DeploymentReported(
+            report = DeploymentReported(
                 instance_id=safe_id,
                 generation=directive.generation,
                 deployment_epoch=directive.deployment_epoch,
@@ -601,6 +673,17 @@ class InstanceStore:
                 observed_revision=state.active_revision,
                 logs=str(exc),
             )
+            self.save_state(
+                AgentInstanceState(
+                    instance_id=safe_id,
+                    active_revision=state.active_revision,
+                    previous_revision=state.previous_revision,
+                    last_attempted_epoch=directive.deployment_epoch,
+                    in_progress_epoch=None,
+                    pending_report=report.model_dump(mode="json"),
+                )
+            )
+            return report
 
         release_dir = self._release_dir(safe_id, directive.revision)
         meta = ReleaseMetadata(
@@ -616,37 +699,37 @@ class InstanceStore:
             sni_hostname=directive.sni_hostname,
         )
         try:
-            release_dir.mkdir(parents=True, exist_ok=True)
-            _atomic_write_bytes(
-                release_dir / "private.key",
-                _serialize_private_key(private_key),
-                key_group=adapter.key_group,
-                is_private_key=True,
-            )
-            _atomic_write_bytes(
-                release_dir / "fullchain.crt",
-                directive.fullchain_pem.encode("utf-8"),
-            )
-            _atomic_write_bytes(
-                release_dir / "metadata.json",
-                json.dumps(meta.to_dict(), sort_keys=True, indent=2).encode("utf-8") + b"\n",
-            )
-            _fsync_dir(release_dir)
-            _fsync_dir(release_dir.parent)
+            if directive.revision != state.active_revision:
+                release_dir.mkdir(parents=True, exist_ok=True)
+                _atomic_write_bytes(
+                    release_dir / "private.key",
+                    _serialize_private_key(private_key),
+                    key_group=adapter.key_group,
+                    is_private_key=True,
+                )
+                _atomic_write_bytes(
+                    release_dir / "fullchain.crt",
+                    directive.fullchain_pem.encode("utf-8"),
+                )
+                _atomic_write_bytes(
+                    release_dir / "metadata.json",
+                    json.dumps(meta.to_dict(), sort_keys=True, indent=2).encode("utf-8") + b"\n",
+                )
+                _fsync_dir(release_dir)
+                _fsync_dir(release_dir.parent)
+            elif not (
+                (release_dir / "private.key").is_file()
+                and (release_dir / "fullchain.crt").is_file()
+                and (release_dir / "metadata.json").is_file()
+            ):
+                raise FileNotFoundError(
+                    f"active release directory {release_dir} is missing required files"
+                )
         except (KeyError, OSError) as exc:
             if directive.revision != state.active_revision:
                 with suppress(OSError):
                     shutil.rmtree(release_dir)
-            self.save_state(
-                AgentInstanceState(
-                    instance_id=safe_id,
-                    active_revision=state.active_revision,
-                    previous_revision=state.previous_revision,
-                    last_attempted_epoch=directive.deployment_epoch,
-                    in_progress_epoch=None,
-                )
-            )
-            return DeploymentReported(
+            report = DeploymentReported(
                 instance_id=safe_id,
                 generation=directive.generation,
                 deployment_epoch=directive.deployment_epoch,
@@ -654,12 +737,6 @@ class InstanceStore:
                 observed_revision=state.active_revision,
                 logs=f"failed to stage release: {exc}",
             )
-
-        validate_res = await adapter.validate()
-        if not validate_res.ok:
-            if directive.revision != state.active_revision:
-                shutil.rmtree(release_dir)
-                _fsync_dir(release_dir.parent)
             self.save_state(
                 AgentInstanceState(
                     instance_id=safe_id,
@@ -667,9 +744,17 @@ class InstanceStore:
                     previous_revision=state.previous_revision,
                     last_attempted_epoch=directive.deployment_epoch,
                     in_progress_epoch=None,
+                    pending_report=report.model_dump(mode="json"),
                 )
             )
-            return DeploymentReported(
+            return report
+
+        validate_res = await adapter.validate()
+        if not validate_res.ok:
+            if directive.revision != state.active_revision:
+                shutil.rmtree(release_dir)
+                _fsync_dir(release_dir.parent)
+            report = DeploymentReported(
                 instance_id=safe_id,
                 generation=directive.generation,
                 deployment_epoch=directive.deployment_epoch,
@@ -677,6 +762,17 @@ class InstanceStore:
                 observed_revision=state.active_revision,
                 logs=validate_res.format_logs() or "adapter validate failed",
             )
+            self.save_state(
+                AgentInstanceState(
+                    instance_id=safe_id,
+                    active_revision=state.active_revision,
+                    previous_revision=state.previous_revision,
+                    last_attempted_epoch=directive.deployment_epoch,
+                    in_progress_epoch=None,
+                    pending_report=report.model_dump(mode="json"),
+                )
+            )
+            return report
 
         in_progress_state = AgentInstanceState(
             instance_id=safe_id,
@@ -763,13 +859,23 @@ class InstanceStore:
                 reason=f"failed to load candidate release metadata on recovery: {exc}",
             )
 
+        required_ids: list[str] = [meta.sni_hostname]
+        pending_meta = self._pending_dir(safe_id, meta.generation) / "csr.json"
+        if pending_meta.is_file():
+            try:
+                raw = json.loads(pending_meta.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("identifiers"), list):
+                    required_ids.extend(str(item) for item in raw["identifiers"])
+            except (OSError, ValueError, TypeError):
+                pass
+
         try:
             await probe_fn(
                 meta.listen_address,
                 meta.listen_port,
                 meta.sni_hostname,
                 meta.leaf_fingerprint_sha256,
-                (meta.sni_hostname,),
+                tuple(dict.fromkeys(required_ids)),
             )
         except TlsProbeError as exc:
             return await self._rollback_to_previous(
